@@ -193,7 +193,9 @@ public class ManualValidationController : Controller
     //
     // No "all done" message (client requirement, 2026-11-28: "I did not request these
     // notifications") - redirect is the only signal; see the JS, which navigates to the Manual
-    // Validation list whenever redirect is true instead of reloading this page.
+    // Validation list whenever redirect is true instead of reloading this page. Likewise, no
+    // "queued for migration" message either (client requirement, 2026-11-28: not in the acceptance
+    // criteria) - the page just reloads silently so the button is ready for the next combination.
     [HttpPost]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ReadyForMigration(int id, CancellationToken cancellationToken)
@@ -205,7 +207,7 @@ public class ManualValidationController : Controller
             {
                 // Nothing left at all (every combination already attempted) - redirect silently,
                 // same destination as the "just queued the last one" case below.
-                return Json(new { success = true, redirect = true, message = (string?)null });
+                return Json(new { success = true, redirect = true });
             }
 
             var recordIds = new[] { nextEligibleId.Value };
@@ -223,14 +225,19 @@ public class ManualValidationController : Controller
                 }
             });
 
-            return Json(new
-            {
-                success = true,
-                redirect = isLastCombination,
-                message = isLastCombination ? (string?)null : "This combination has been queued for migration.",
-            });
+            return Json(new { success = true, redirect = isLastCombination });
         }
-        catch (Exception ex) when (ex is NotFoundException or BusinessValidationException or ForbiddenAppException or ConflictException)
+        catch (ConflictException)
+        {
+            // A genuine near-simultaneous duplicate-click race (client requirement, 2026-11-28: not
+            // in the acceptance criteria, so no toast for this specific case either) - the DB
+            // uniqueness check already prevented any duplicate row/submission; this is purely a
+            // UI-level "someone else's click already landed a moment ago" collision, so the page
+            // just reloads silently (same shape as an ordinary successful click) to show the
+            // current, already-correct state.
+            return Json(new { success = true, redirect = false });
+        }
+        catch (Exception ex) when (ex is NotFoundException or BusinessValidationException or ForbiddenAppException)
         {
             return Json(new { success = false, message = ex.Message });
         }

@@ -824,17 +824,16 @@
                   setRfmProcessing(false);
                   return;
                 }
-                // No toast for the "nothing left"/"that was the last one" case (client
-                // requirement, 2026-11-28: no extra notification for this) - redirect straight to
-                // the Manual Validation list instead, same as the old one-shot flow used to.
-                // Otherwise, just reload this page so the same button is usable again for the
-                // next combination.
+                // No success toast at all here (client requirement, 2026-11-28: neither the
+                // "queued" message nor the "all done" message are in the acceptance criteria) -
+                // redirect straight to the Manual Validation list once nothing is left, same as the
+                // old one-shot flow used to; otherwise just reload this page silently so the same
+                // button is usable again for the next combination.
                 if (data.redirect) {
                   window.location.href = '/ManualValidation';
                   return;
                 }
-                if (data.message) toast(data.message, 'success');
-                setTimeout(function () { window.location.reload(); }, 900);
+                window.location.reload();
               })
               .catch(function () {
                 toast('Unable to mark this record as Ready for Migration. Please try again.', 'error');
