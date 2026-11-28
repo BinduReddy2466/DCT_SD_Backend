@@ -7,7 +7,10 @@ namespace DCT_SD.Services;
 
 public class ImageDecryptionClient : IImageDecryptionClient
 {
-    private const string RequestUri = "/api/image/GetFileBinaryImage";
+    // Confirmed 2026-11-28 from the client's own real config ("DecryptImage":{"Imagepath":
+    // "https://pathsetteriis.lares.com.ph:4443/api/Image/GetFileBinaryImage"}) - note the capital
+    // "I" in "Image", unlike the earlier reference screenshot's lowercase path.
+    private const string RequestUri = "/api/Image/GetFileBinaryImage";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly HttpClient _httpClient;
