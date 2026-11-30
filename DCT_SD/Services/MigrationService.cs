@@ -469,6 +469,7 @@ public class MigrationService : IMigrationService
                 tracked.ProcessingCompletedAt = DateTime.UtcNow;
                 tracked.MigratedToRdName = tracked.RdName;
                 tracked.TargetSystemActivationStatus = "Activated";
+                tracked.TitleTargetSystemValidation = await ComputeTitleTargetSystemValidationAsync(tracked, cancellationToken);
                 await _context.SaveChangesAsync(cancellationToken);
                 await RecalculateSupportingDocumentStatusAsync(tracked.Id, cancellationToken);
                 await MarkManualValidationRequestMigratedIfCompleteAsync(tracked.RequestNumber, cancellationToken);
@@ -508,13 +509,16 @@ public class MigrationService : IMigrationService
                 return;
             }
 
-            // Entry Record / Associated Title Target System Validation (spec: "Display Target
-            // System Validation Based on Business Rules and Migration API Response") - both facts
-            // come from this same successful response, regardless of whether every submitted
-            // document ends up recognized below, so both are set unconditionally here rather than
-            // only on a fully-Completed outcome.
+            // Entry Record Target System Validation (spec: "Display Target System Validation Based
+            // on Business Rules and Migration API Response") - comes from this same successful
+            // response, regardless of whether every submitted document ends up recognized below,
+            // so it's set unconditionally here rather than only on a fully-Completed outcome.
+            // Associated Title Target System Validation is NOT set from titleStatus (client-
+            // confirmed 2026-11-28: it always just reports success/association generically, it
+            // doesn't reliably distinguish "already associated" from "first time") - it's computed
+            // from DCT's own migration history instead, only once the outcome below is actually
+            // Completed (see ComputeTitleTargetSystemValidationAsync at both success branches).
             tracked.TargetSystemValidation = MapEntryTargetSystemValidation(result.Response.EntryStatus);
-            tracked.TitleTargetSystemValidation = MapTitleTargetSystemValidation(result.Response.TitleStatus);
 
             // Positional correlation - same rationale as the former SystemMigrationService
             // .ProcessOneAsync (the API's documentId/sequence are not reliable per-item keys; see
@@ -579,6 +583,7 @@ public class MigrationService : IMigrationService
                 tracked.ProcessingCompletedAt = now;
                 tracked.MigratedToRdName = tracked.RdName;
                 tracked.TargetSystemActivationStatus = "Activated";
+                tracked.TitleTargetSystemValidation = await ComputeTitleTargetSystemValidationAsync(tracked, cancellationToken);
             }
             else
             {
@@ -1457,24 +1462,33 @@ public class MigrationService : IMigrationService
             : _configuration["TargetSystemValidation:EntryNewValue"] ?? "Not Existing";
 
     // Associated Title-level Target System Validation (spec section 2). Client-confirmed rule,
-    // 2026-11-28 ("existing means already associated, not existing means associated") - no
-    // Entry-No cross-check (an earlier version only assigned a value when the Entry No embedded in
-    // titleStatus, e.g. "Existing title Entry No: 2026000001", literally matched the Range Entry
-    // Number we submitted, which left this blank for genuinely-associated titles whenever
-    // PHILARIS-RD's embedded reference wasn't a literal match, as seen on a real record):
-    //  - null/blank titleStatus -> null (nothing to assign confidently either way).
-    //  - titleStatus starts with "Existing title" -> the configured ExistingTitleValue (default
-    //    "Already Associated") - acceptance criteria item a.
-    //  - any other non-blank value -> the configured TitleNewValue (default "Associated") -
-    //    acceptance criteria item b (first-time association).
-    private string? MapTitleTargetSystemValidation(string? titleStatus)
+    // 2026-11-28: the external API's own titleStatus always just reports success/association
+    // generically for a completed migration - it does NOT reliably distinguish "already
+    // associated before" from "associated for the first time" ("status will always be associated
+    // for all successful migration"). So this is determined entirely from DCT's own migration
+    // history instead, never from titleStatus's wording: Titles are only ever linked to an Entry
+    // (PEB) through DCT's own migration process, so if this same Title (RdCode + TitleSequence)
+    // already has another MigrationRecord that reached Completed, it was associated before -
+    // otherwise this is its first successful association. Only called once an outcome is actually
+    // Completed (both call sites in ProcessMigrationAsync).
+    private async Task<string> ComputeTitleTargetSystemValidationAsync(MigrationRecord tracked, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(titleStatus))
+        if (string.IsNullOrWhiteSpace(tracked.TitleSequence))
         {
-            return null;
+            // No reliable identity to match "this same Title" against another row - can't tell
+            // whether it was previously associated, so treat as a first-time association rather
+            // than risk a false "Already Associated" match.
+            return _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
         }
 
-        return titleStatus.TrimStart().StartsWith("Existing title", StringComparison.OrdinalIgnoreCase)
+        var previouslyMigrated = await _context.MigrationRecords.AsNoTracking()
+            .AnyAsync(m => m.Id != tracked.Id
+                && m.RdCode == tracked.RdCode
+                && m.TitleSequence == tracked.TitleSequence
+                && m.ProcessingStatus == MigrationProcessingStatus.Completed,
+                cancellationToken);
+
+        return previouslyMigrated
             ? _configuration["TargetSystemValidation:ExistingTitleValue"] ?? "Already Associated"
             : _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
     }

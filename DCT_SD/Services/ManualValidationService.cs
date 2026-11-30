@@ -93,17 +93,21 @@ public class ManualValidationService : IManualValidationService
         return query;
     }
 
-    // Level 1 ONLY (2026-11-16, Entry Number-based consolidation across processing instances -
-    // supersedes the 2026-11-16 folder-wise grouping fix, which incorrectly made FolderPath part
-    // of this key): rows sharing the exact same (RdCode, EntryNumbersCsv) pair become one UI row -
-    // never EntryNumbersCsv alone (the same Entry Number can recur under a different RD) and never
-    // RdCode alone (one RD has many unrelated Entry Numbers). EntryNumberRange is a separate field
-    // (the Details page's own editable "Entry Number" display field - see SaveAsync) and plays no
-    // part in this key. A blank/whitespace EntryNumbersCsv (NULL included), or a blank RdCode,
-    // never groups - each such row is identified independently by its own Id.
+    // Level 1 (changed 2026-11-30, per explicit client direction: group key is now (RdCode,
+    // EntryNumberRange), not EntryNumbersCsv): rows sharing the exact same (RdCode,
+    // EntryNumberRange) pair become one UI row - never EntryNumberRange alone (the same Entry
+    // Number can recur under a different RD) and never RdCode alone (one RD has many unrelated
+    // Entry Numbers). A blank/whitespace EntryNumberRange, or a blank RdCode, never groups - each
+    // such row is identified independently by its own Id.
     //
-    // FolderPath is deliberately NOT part of this key: the same Entry Number can legitimately be
-    // processed multiple times under different physical folders (different OcrExtractionRecords
+    // NOTE: EntryNumberRange is the Details page's own editable "Entry Number" field (see
+    // SaveAsync) and can also vary slightly between separate OCR processing runs of the same real
+    // entry - using it here means an edit to that field, or a differently-OCR'd re-extraction, can
+    // now change which rows group together (this is a known, accepted tradeoff of this change, not
+    // an oversight).
+    //
+    // FolderPath is still deliberately NOT part of this key: the same Entry Number can legitimately
+    // be processed multiple times under different physical folders (different OcrExtractionRecords
     // rows), and every one of those processing instances must still consolidate into this SAME
     // overall group, not split into separate ones just because the folder changed. See
     // GetEntryNumberGroupAsync/PartitionIntoProcessingInstances for how FolderPath/
@@ -112,9 +116,9 @@ public class ManualValidationService : IManualValidationService
     // within this broader group, never to decide what belongs in it.
     private static List<List<ManualValidationRequest>> GroupMatchingRecords(List<ManualValidationRequest> matchingRecords) =>
         matchingRecords
-            .GroupBy(r => string.IsNullOrWhiteSpace(r.RdCode) || string.IsNullOrWhiteSpace(r.EntryNumbersCsv)
+            .GroupBy(r => string.IsNullOrWhiteSpace(r.RdCode) || string.IsNullOrWhiteSpace(r.EntryNumberRange)
                 ? $"__row:{r.Id}"
-                : $"{r.RdCode}|{r.EntryNumbersCsv}")
+                : $"{r.RdCode}|{r.EntryNumberRange}")
             .Select(g => g.OrderBy(r => r.Id).ToList())
             .ToList();
 
@@ -235,7 +239,7 @@ public class ManualValidationService : IManualValidationService
         var record = await GetActiveRecordAsync(id, cancellationToken);
         EnsureNotLockedByAnotherUser(record);
 
-        // Every row sharing this record's RdCode + EntryNumbersCsv - the Level-1 Entry Number
+        // Every row sharing this record's RdCode + EntryNumberRange - the Level-1 Entry Number
         // group (see GetEntryNumberGroupAsync), spanning every processing instance/folder, not
         // just this record's own. Locking stays scoped to `record` alone
         // (EnsureNotLockedByAnotherUser above only checked that one row); group siblings are
@@ -432,11 +436,12 @@ public class ManualValidationService : IManualValidationService
         // Matching key fixed to RdCode + EntryNumberRange (2026-11-03) - this used to compare/
         // query on EntryNumbersCsv, which was correct back when EntryNumbersCsv WAS the grouping
         // key, but became stale once the grouping key changed to EntryNumberRange without this
-        // block being updated to match (the regression). NOTE (2026-11-16): this block is about
-        // the EXTERNAL RD Fetch service's own "merge entry" concept, a different, narrower concern
-        // from this app's own Entry Number consolidation grouping (GetEntryNumberGroupAsync, keyed
-        // on RdCode + EntryNumbersCsv) - it intentionally stays keyed on EntryNumberRange, the
-        // field this Details page's own "Entry Number" box edits, not on EntryNumbersCsv.
+        // block being updated to match (the regression). NOTE (2026-11-16 through 2026-11-30): this
+        // block is about the EXTERNAL RD Fetch service's own "merge entry" concept, a different,
+        // narrower concern from this app's own Entry Number consolidation grouping
+        // (GetEntryNumberGroupAsync) - both now happen to be keyed on the same field
+        // (RdCode + EntryNumberRange, since 2026-11-30), but they remain two independent concerns
+        // that are re-derived separately, not the same query reused.
         // EntryNumberRange is now written by this Save itself (the mutation loop above, from the
         // "Entry Number" field), so this check always runs against the record's just-saved value,
         // not a stale pre-edit snapshot. A blank/whitespace EntryNumberRange means this record has
@@ -892,7 +897,7 @@ public class ManualValidationService : IManualValidationService
     // null / null / null) here - the actual outcome isn't known until that background processing
     // (or a later Reprocess) completes. Deliberately never sets MigratedAt itself (that's reserved
     // for when a real migration outcome exists). Processes the WHOLE Entry Number group the clicked record belongs to
-    // (RdCode + EntryNumbersCsv, spanning every processing instance/folder - see
+    // (RdCode + EntryNumberRange, spanning every processing instance/folder - see
     // GetEntryNumberGroupAsync/GroupMatchingRecords), not just the single selected record - fixed
     // 2026-11-16: once the list page started collapsing a group's sibling Title Records into one
     // visible row, a sibling that isn't the group's representative row had no way to be
@@ -1173,25 +1178,24 @@ public class ManualValidationService : IManualValidationService
             .FirstOrDefaultAsync(r => r.Id == id && r.MigratedAt == null, cancellationToken)
             ?? throw new NotFoundException("Manual validation record", id);
 
-    // LEVEL 1 - the overall Entry Number group (2026-11-16, Entry Number-based consolidation
-    // across processing instances). Every active ManualValidationRequest sharing `primary`'s
-    // exact RdCode AND EntryNumbersCsv, in ascending Id order (so "Title Record 1" is always the
-    // earliest-created row) - the key is the (RdCode, EntryNumbersCsv) pair, never EntryNumbersCsv
-    // alone (the same Entry Number can legitimately recur under a different RD) and never RdCode
-    // alone (one RD has many unrelated Entry Numbers), and never RequestNumber or Id.
-    // EntryNumberRange (the Details page's own editable "Entry Number" display/search field - see
-    // SaveAsync/BuildSearchQuery) is a DIFFERENT, narrower concern and plays no part in this key -
-    // EntryNumbersCsv is the raw value the external extraction pipeline sets once at
-    // record-creation time and never changes afterward, which is exactly why it - not the
-    // user-editable EntryNumberRange - is the stable identity that must tie multiple processing
-    // instances of "the same real Entry Number" together, even when each instance's own OCR-
-    // extracted EntryNumberRange text could vary slightly between runs. A blank/whitespace
-    // EntryNumbersCsv (NULL included), or a blank RdCode, never groups - each such row forms a
-    // group of one (itself), identified independently by Id. Returns tracked entities (so SaveAsync/
-    // MarkReadyForMigrationAsync can mutate and persist group siblings directly).
+    // LEVEL 1 - the overall Entry Number group (changed 2026-11-30, per explicit client direction:
+    // group key is now (RdCode, EntryNumberRange), not EntryNumbersCsv - matches GroupMatchingRecords'
+    // key above, so the list page and this Details-page/Ready-for-Migration grouping stay
+    // consistent with each other). Every active ManualValidationRequest sharing `primary`'s exact
+    // RdCode AND EntryNumberRange, in ascending Id order (so "Title Record 1" is always the
+    // earliest-created row) - never RdCode alone (one RD has many unrelated Entry Numbers), and
+    // never RequestNumber or Id. A blank/whitespace EntryNumberRange (NULL included), or a blank
+    // RdCode, never groups - each such row forms a group of one (itself), identified independently
+    // by Id. Returns tracked entities (so SaveAsync/MarkReadyForMigrationAsync can mutate and
+    // persist group siblings directly).
     //
-    // IMPORTANT: this key deliberately does NOT include FolderPath. An earlier fix (same date)
-    // tried RdCode + EntryNumberRange + FolderPath as a single flat key - that was wrong: the same
+    // NOTE: EntryNumberRange is user-editable (see SaveAsync) and can vary slightly between
+    // separate OCR processing runs of the same real entry - using it here means an edit to that
+    // field, or a differently-OCR'd re-extraction, can now change which rows group together (a
+    // known, accepted tradeoff of this change, not an oversight).
+    //
+    // IMPORTANT: this key deliberately does NOT include FolderPath. An earlier fix tried
+    // RdCode + EntryNumberRange + FolderPath as a single flat key - that was wrong: the same
     // Entry Number can legitimately be processed multiple times under different physical folders
     // (a different OcrExtractionRecords row each time), and every one of those processing
     // instances must still consolidate into this SAME overall group, never split into separate
@@ -1200,17 +1204,17 @@ public class ManualValidationService : IManualValidationService
     // group belongs to - see PartitionIntoProcessingInstances/BuildCombinedDocuments below.
     private async Task<List<ManualValidationRequest>> GetEntryNumberGroupAsync(ManualValidationRequest primary, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(primary.RdCode) || string.IsNullOrWhiteSpace(primary.EntryNumbersCsv))
+        if (string.IsNullOrWhiteSpace(primary.RdCode) || string.IsNullOrWhiteSpace(primary.EntryNumberRange))
         {
             return [primary];
         }
 
         var rdCode = primary.RdCode;
-        var entryNumbersCsv = primary.EntryNumbersCsv;
+        var entryNumberRange = primary.EntryNumberRange;
 
         var group = await _context.ManualValidationRequests
             .Include(r => r.OcrExtractionRecord)
-            .Where(r => r.MigratedAt == null && r.RdCode == rdCode && r.EntryNumbersCsv == entryNumbersCsv)
+            .Where(r => r.MigratedAt == null && r.RdCode == rdCode && r.EntryNumberRange == entryNumberRange)
             .OrderBy(r => r.Id)
             .ToListAsync(cancellationToken);
 
@@ -1250,7 +1254,7 @@ public class ManualValidationService : IManualValidationService
         return missing.ToArray();
     }
 
-    // LEVEL 2 - partitions a Level-1 Entry Number group (RdCode + EntryNumbersCsv) into individual
+    // LEVEL 2 - partitions a Level-1 Entry Number group (RdCode + EntryNumberRange) into individual
     // processing instances, each of which shares exactly one DocumentsJson (spec: "identical
     // DocumentsJson values are repeated across sibling records" within one instance). Keyed by
     // OcrExtractionRecordId when present - two rows pointing at the same OcrExtractionRecords row
