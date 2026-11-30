@@ -30,7 +30,7 @@
       });
     });
 
-    var fieldIds = ['mvRdCode', 'mvEntry', 'mvRdName', 'mvDocumentChangesJson'].concat(titleRecordFieldIds);
+    var fieldIds = ['mvRdCode', 'mvEntry', 'mvRdName', 'mvDocumentChangesJson', 'mvDocumentRenamesJson'].concat(titleRecordFieldIds);
     var fieldEls = {};
     fieldIds.forEach(function (id) {
       fieldEls[id] = document.getElementById(id);
@@ -233,6 +233,16 @@
       // successful save or on discard. { [docId]: { code, name } }
       var pendingChanges = {};
 
+      // Which rows currently show their filename as an editable input, keyed by index (client
+      // requirement, 2026-11-30: Edit just makes the name editable - no separate Save/Cancel per
+      // row; the page's own existing Save button is what persists it). { [index]: true }
+      var editingFilenameIndexes = {};
+      // Zero or more pending Image File Name edits, keyed by doc.id - same deferred-until-Save
+      // convention as pendingChanges above (never sent except as part of Save; cleared entirely
+      // on a successful save or on discard). { [docId]: newFileName }
+      var pendingFilenameChanges = {};
+      var duplicateInFlight = {};
+
       function effectiveDocumentName(doc) {
         var p = pendingChanges[doc.id];
         return p ? p.name : doc.documentName;
@@ -298,6 +308,7 @@
       }
 
       function effectiveFileName(doc) {
+        if (pendingFilenameChanges[doc.id] !== undefined) return pendingFilenameChanges[doc.id];
         var p = pendingChanges[doc.id];
         return p ? generatedFileName(doc, p.code, p.name) : doc.renamedFileName;
       }
@@ -471,7 +482,38 @@
           // initial markup exactly (Details.cshtml's @for loop), so a long Image File Name or
           // Document Type wraps onto multiple lines instead of overflowing, with no data loss.
           fileTd.className = 'small font-monospace text-break';
-          fileTd.textContent = effectiveFileName(doc);
+
+          if (editingFilenameIndexes[index]) {
+            // No Save/Cancel here (client requirement, 2026-11-30) - this is just a plain editable
+            // input; the page's own existing Save button is what actually persists it (see the
+            // 'input' listener below, which keeps pendingFilenameChanges/mvDocumentRenamesJson in
+            // sync as the user types, exactly like the Document Type dropdown's own pendingChanges).
+            var filenameInput = document.createElement('input');
+            filenameInput.type = 'text';
+            filenameInput.className = 'form-control form-control-sm';
+            filenameInput.value = effectiveFileName(doc);
+            filenameInput.setAttribute('data-doc-filename-input', '');
+            filenameInput.setAttribute('data-doc-index', String(index));
+            fileTd.appendChild(filenameInput);
+          } else {
+            var fileWrap = document.createElement('div');
+            fileWrap.className = 'd-flex align-items-center gap-1 flex-wrap';
+
+            var fileText = document.createElement('span');
+            fileText.setAttribute('data-doc-filename-text', '');
+            fileText.textContent = effectiveFileName(doc);
+
+            var editFilenameBtn = document.createElement('button');
+            editFilenameBtn.type = 'button';
+            editFilenameBtn.className = 'btn btn-link btn-sm p-0';
+            editFilenameBtn.textContent = 'Edit';
+            editFilenameBtn.setAttribute('data-doc-edit-filename', '');
+            editFilenameBtn.setAttribute('data-doc-index', String(index));
+
+            fileWrap.appendChild(fileText);
+            fileWrap.appendChild(editFilenameBtn);
+            fileTd.appendChild(fileWrap);
+          }
 
           var nameTd = document.createElement('td');
           nameTd.className = 'small fw-medium text-break';
@@ -518,9 +560,22 @@
             nameTd.textContent = effectiveDocumentName(doc);
           }
 
+          var dupTd = document.createElement('td');
+          dupTd.className = 'text-center';
+          var dupCheckbox = document.createElement('input');
+          dupCheckbox.type = 'checkbox';
+          dupCheckbox.className = 'form-check-input';
+          dupCheckbox.checked = !!doc.isDuplicate;
+          dupCheckbox.disabled = !!duplicateInFlight[doc.id];
+          dupCheckbox.setAttribute('data-doc-duplicate-checkbox', '');
+          dupCheckbox.setAttribute('data-doc-index', String(index));
+          dupCheckbox.setAttribute('aria-label', 'Mark as duplicate');
+          dupTd.appendChild(dupCheckbox);
+
           row.appendChild(idxTd);
           row.appendChild(fileTd);
           row.appendChild(nameTd);
+          row.appendChild(dupTd);
           listEl.appendChild(row);
         });
       }
@@ -545,6 +600,14 @@
           return { index: id, code: p.code, name: p.name };
         });
         document.getElementById('mvDocumentChangesJson').value = arr.length ? JSON.stringify(arr) : '';
+      }
+
+      function syncPendingFilenameChangesField() {
+        var ids = Object.keys(pendingFilenameChanges).map(Number).sort(function (a, b) { return a - b; });
+        var arr = ids.map(function (id) {
+          return { index: id, fileName: pendingFilenameChanges[id] };
+        });
+        document.getElementById('mvDocumentRenamesJson').value = arr.length ? JSON.stringify(arr) : '';
       }
 
       function renderDoc() {
@@ -580,6 +643,9 @@
       revertPendingDocumentChange = function () {
         pendingChanges = {};
         syncPendingChangesField();
+        pendingFilenameChanges = {};
+        editingFilenameIndexes = {};
+        syncPendingFilenameChangesField();
         renderDocumentList();
         updateDocTypeControls();
       };
@@ -593,6 +659,29 @@
         documents = newDocuments;
         pendingChanges = {};
         syncPendingChangesField();
+        pendingFilenameChanges = {};
+        editingFilenameIndexes = {};
+        syncPendingFilenameChangesField();
+
+        var matchIndex = documents.findIndex(function (d) {
+          return current && (d.renamedFileName === current.renamedFileName || d.id === current.id);
+        });
+        activeIndex = matchIndex >= 0 ? matchIndex : Math.min(activeIndex, documents.length - 1);
+
+        renderDocumentList();
+        renderDoc();
+      }
+
+      // Swaps in the server's freshly recomputed Documents list after a Duplicate-flag toggle or
+      // filename rename (both immediate auto-saves, never deferred to the page's own Save button -
+      // client requirement, 2026-11-30) and keeps showing the same document. Deliberately distinct
+      // from applySavedDocuments above: that one also resets pendingChanges/DocumentChangesJson,
+      // which would silently discard an in-progress (not-yet-Saved) Document Type selection the
+      // user hasn't submitted yet - this one only swaps the list and re-renders.
+      function applyRefreshedDocuments(newDocuments) {
+        if (!newDocuments || !newDocuments.length) return;
+        var current = documents[activeIndex];
+        documents = newDocuments;
 
         var matchIndex = documents.findIndex(function (d) {
           return current && (d.renamedFileName === current.renamedFileName || d.id === current.id);
@@ -605,9 +694,38 @@
 
       if (listEl) {
         listEl.addEventListener('click', function (e) {
+          // Clicking the Duplicate checkbox or the filename input never re-selects the row/reloads
+          // the viewer - the checkbox's own 'change' handler below drives the toggle, and typing
+          // in the filename input shouldn't trigger a viewer reload mid-edit.
+          if (e.target.closest('[data-doc-duplicate-checkbox]') || e.target.closest('[data-doc-filename-input]')) {
+            return;
+          }
+
+          var editBtn = e.target.closest('[data-doc-edit-filename]');
+          if (editBtn) {
+            editingFilenameIndexes[Number(editBtn.getAttribute('data-doc-index'))] = true;
+            renderDocumentList();
+            return;
+          }
+
           var item = e.target.closest('[data-doc-index]');
           if (!item) return;
           selectDoc(Number(item.getAttribute('data-doc-index')));
+        });
+
+        // Keeps pendingFilenameChanges/mvDocumentRenamesJson in sync as the user types - never
+        // re-renders the list here (that would wipe the input's focus/cursor position on every
+        // keystroke); the input element itself already shows what's typed. Submitted only as part
+        // of the page's own Save button, same deferred-until-Save convention as the Document Type
+        // dropdown's pendingChanges.
+        listEl.addEventListener('input', function (e) {
+          var filenameInput = e.target.closest('[data-doc-filename-input]');
+          if (!filenameInput) return;
+
+          var index = Number(filenameInput.getAttribute('data-doc-index'));
+          var doc = documents[index];
+          pendingFilenameChanges[doc.id] = filenameInput.value;
+          syncPendingFilenameChangesField();
         });
 
         // Inline Document Type dropdown, one per eligible row (see renderDocumentList) - handled
@@ -616,6 +734,41 @@
         // document into the Image Viewer), which is harmless and lets the user see the image
         // they're reclassifying without an extra click.
         listEl.addEventListener('change', function (e) {
+          var dupCheckbox = e.target.closest('[data-doc-duplicate-checkbox]');
+          if (dupCheckbox) {
+            var dupIndex = Number(dupCheckbox.getAttribute('data-doc-index'));
+            var dupDoc = documents[dupIndex];
+            var newValue = dupCheckbox.checked;
+
+            dupCheckbox.disabled = true;
+            duplicateInFlight[dupDoc.id] = true;
+
+            var dupBody = new URLSearchParams({ documentId: dupDoc.id, isDuplicate: newValue, __RequestVerificationToken: token });
+            fetch('/ManualValidation/ToggleDocumentDuplicate/' + recordId, { method: 'POST', body: dupBody, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+              .then(function (r) {
+                if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;
+                return r.json();
+              })
+              .then(function (data) {
+                delete duplicateInFlight[dupDoc.id];
+                if (!data) return;
+                if (!data.success) {
+                  toast(data.message || 'Unable to update the Duplicate flag. Please try again.', 'error');
+                  dupCheckbox.checked = !newValue;
+                  dupCheckbox.disabled = false;
+                  return;
+                }
+                applyRefreshedDocuments(data.documents);
+              })
+              .catch(function () {
+                delete duplicateInFlight[dupDoc.id];
+                toast('Unable to update the Duplicate flag. Please try again.', 'error');
+                dupCheckbox.checked = !newValue;
+                dupCheckbox.disabled = false;
+              });
+            return;
+          }
+
           var select = e.target.closest('[data-doc-type-select]');
           if (!select) return;
 

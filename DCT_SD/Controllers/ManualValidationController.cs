@@ -165,6 +165,26 @@ public class ManualValidationController : Controller
         }
     }
 
+    // Immediate auto-save (client requirement, 2026-11-30) - unlike Document Type corrections (and
+    // unlike an Image File Name edit, which is deferred to the Save button below - see
+    // ManualValidationService.ApplyDocumentRenames), each checkbox toggle persists right away.
+    // Returns the freshly recomputed Documents list so the client can re-render without a full
+    // page reload.
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> ToggleDocumentDuplicate(int id, int documentId, bool isDuplicate, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var documents = await _manualValidationService.SetDocumentDuplicateFlagAsync(id, documentId, isDuplicate, cancellationToken);
+            return Json(new { success = true, documents });
+        }
+        catch (Exception ex) when (ex is NotFoundException or ForbiddenAppException or BusinessValidationException)
+        {
+            return Json(new { success = false, message = ex.Message });
+        }
+    }
+
     [HttpPost]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Close(int id, [FromForm] string remarks, CancellationToken cancellationToken)

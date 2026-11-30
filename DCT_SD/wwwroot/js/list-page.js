@@ -7,8 +7,24 @@
 (function () {
   'use strict';
 
+  // Generic Bootstrap tooltip init/reinit for any [data-bs-toggle="tooltip"] element inside a
+  // container - shared by every list page through swapResults below (client requirement,
+  // 2026-11-30, Manual Validation's truncated Entry Number column; harmless no-op for every other
+  // list page unless/until they add this same attribute). Disposes any existing instance first so
+  // a page swapped back in with the same DOM structure (e.g. Clear, or navigating back to page 1)
+  // never ends up with a stale/duplicate tooltip instance attached.
+  function initTooltips(container) {
+    if (!window.bootstrap) return;
+    container.querySelectorAll('[data-bs-toggle="tooltip"]').forEach(function (el) {
+      var existing = window.bootstrap.Tooltip.getInstance(el);
+      if (existing) existing.dispose();
+      new window.bootstrap.Tooltip(el);
+    });
+  }
+
   function swapResults(container, html) {
     container.innerHTML = html;
+    initTooltips(container);
   }
 
   // Shared "From Date"/"To Date" range validation: every date-range filter in the app (Fetch
@@ -145,5 +161,8 @@
 
   document.addEventListener('DOMContentLoaded', function () {
     document.querySelectorAll('[data-list-page-form]').forEach(initListPage);
+    // Covers the initial server-rendered results (before any AJAX swap has happened) - swapResults
+    // above handles every subsequent search/pagination/page-size change.
+    initTooltips(document);
   });
 })();

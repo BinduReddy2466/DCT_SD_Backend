@@ -25,6 +25,11 @@
          name}), per the acceptance criteria: only ever sent to the server as part of this same
          Save submit - never on selection change. -->
     <input type="hidden" id="mvDocumentChangesJson" name="DocumentChangesJson" value="" />
+    <!-- Zero or more pending Image File Name edits (JSON array of {index, fileName}), client
+         requirement 2026-11-30: Edit just makes the name editable, no separate Save/Cancel per
+         row - only sent as part of this same Save submit, same convention as DocumentChangesJson
+         above. -->
+    <input type="hidden" id="mvDocumentRenamesJson" name="DocumentRenamesJson" value="" />
 
     <div class="card p-3 mb-3">
         <h6 class="text-muted text-uppercase small fw-semibold mb-2">General Information</h6>
@@ -86,13 +91,13 @@
                                 </select>
                             </td>
                             <td class="mb-3 @(trMissing.Contains("plan") ? "missing-field" : "")">
-                                <input type="text" class="form-control form-control-sm" id="mvPlan_@i" name="TitleRecords[@i].Plan" placeholder="Required" value="@titleRecord.Plan" aria-label="Plan Number" />
+                                <input type="text" class="form-control form-control-sm" id="mvPlan_@i" name="TitleRecords[@i].Plan" value="@titleRecord.Plan" aria-label="Plan Number" />
                             </td>
                             <td class="mb-3 @(trMissing.Contains("block") ? "missing-field" : "")">
-                                <input type="text" class="form-control form-control-sm" id="mvBlock_@i" name="TitleRecords[@i].Block" placeholder="Required" value="@titleRecord.Block" aria-label="Block Number" />
+                                <input type="text" class="form-control form-control-sm" id="mvBlock_@i" name="TitleRecords[@i].Block" value="@titleRecord.Block" aria-label="Block Number" />
                             </td>
                             <td class="mb-3 @(trMissing.Contains("lot") ? "missing-field" : "")">
-                                <input type="text" class="form-control form-control-sm" id="mvLot_@i" name="TitleRecords[@i].Lot" placeholder="Required" value="@titleRecord.Lot" aria-label="Lot Number" />
+                                <input type="text" class="form-control form-control-sm" id="mvLot_@i" name="TitleRecords[@i].Lot" value="@titleRecord.Lot" aria-label="Lot Number" />
                             </td>
                             <td class="mb-3 @(trMissing.Contains("titleSequence") ? "missing-field" : "")">
                                 <input type="text" class="form-control form-control-sm bg-body-secondary font-monospace" id="mvTitleSeq_@i" name="TitleRecords[@i].TitleSequence" readonly
@@ -171,6 +176,7 @@
                                     <th style="width: 3rem; white-space: nowrap; text-align: center;">#</th>
                                     <th>Image File Name</th>
                                     <th>Document Type</th>
+                                    <th style="width: 5.5rem; white-space: nowrap; text-align: center;">Duplicate</th>
                                 </tr>
                             </thead>
                             <tbody id="mvDocumentList">
@@ -179,8 +185,16 @@
                                     var doc = Model.Documents[i];
                                     <tr role="button" data-doc-index="@i" class="@(i == 0 ? "table-active" : "")" style="cursor: pointer;">
                                         <td class="small text-muted text-center" style="white-space: nowrap;">@(i + 1)</td>
-                                        <td class="small font-monospace text-break">@doc.RenamedFileName</td>
+                                        <td class="small font-monospace text-break">
+                                            <div class="d-flex align-items-center gap-1 flex-wrap">
+                                                <span data-doc-filename-text>@doc.RenamedFileName</span>
+                                                <button type="button" class="btn btn-link btn-sm p-0" data-doc-edit-filename data-doc-index="@i">Edit</button>
+                                            </div>
+                                        </td>
                                         <td class="small fw-medium text-break">@doc.DocumentName</td>
+                                        <td class="text-center">
+                                            <input type="checkbox" class="form-check-input" data-doc-duplicate-checkbox data-doc-index="@i" checked="@doc.IsDuplicate" aria-label="Mark as duplicate" />
+                                        </td>
                                     </tr>
                                 }
                             </tbody>

@@ -32,6 +32,20 @@ CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Defensive safety margin (client requirement, 2026-11-30: "sometimes displays an HTTP 400
+// cookie-related error" when logging in from a browser that already carries this app's cookies -
+// access_token + refresh_token (AuthCookieHelper), the framework's own Antiforgery cookie, and the
+// default Cookie-based TempData provider's cookie can add up over repeated logins on the same
+// browser profile, and the bare, unstyled browser error page reported (no app branding, never
+// reaching this app's own request-logging middleware below) is the signature of Kestrel rejecting
+// an oversized request before the app pipeline ever runs - not an application-level failure).
+// Doubling the default budget costs nothing security-wise (still a bounded limit) and gives real
+// cookie growth comfortable headroom instead of an outright rejection.
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestHeadersTotalSize = 64 * 1024; // default 32 KB
+});
+
 // One timestamped file per run under Logs/, capturing everything already going to the console -
 // every outbound call to the external RD Fetch API (the built-in HttpClient logging handlers
 // log "Sending HTTP request POST http://.../fetch/start" etc. for every request/response),
@@ -187,6 +201,26 @@ using (var settingsScope = app.Services.CreateScope())
 
 app.UseHttpsRedirection();
 app.UseStaticFiles();
+
+// Explicit no-store (client requirement, 2026-11-30, applied app-wide - "across all application
+// URLs" - not just Login): placed after UseStaticFiles so CSS/JS/image responses (already handled
+// and short-circuited above) keep their normal caching behavior; every dynamic page past this
+// point is either authenticated or itself auth-adjacent (Login/ForgotPassword/ResetPassword), so
+// there is no legitimately cacheable dynamic response to preserve. Removes a textbook cause of
+// "stale cached page replays an old antiforgery token" outright - a page that renders a hidden
+// __RequestVerificationToken field should never be servable from any cache (the browser's own
+// back/forward cache, a corporate proxy, etc.), and this guarantees it never is, regardless of
+// which specific cache might otherwise have held onto a copy.
+app.Use(async (context, next) =>
+{
+    context.Response.OnStarting(() =>
+    {
+        context.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+        context.Response.Headers.Pragma = "no-cache";
+        return Task.CompletedTask;
+    });
+    await next();
+});
 
 app.UseRouting();
 

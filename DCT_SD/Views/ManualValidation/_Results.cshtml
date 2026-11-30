@@ -31,7 +31,25 @@
                     <tr>
                         <td class="font-monospace small">@(item.RdCode ?? "—")</td>
                         <td>@(item.RdName ?? "—")</td>
-                        <td class="cell-wrap" title="@(item.EntryNumbersCsv ?? "—")">@(item.EntryNumbersCsv is null ? "—" : TextTruncate.ForDisplay(item.EntryNumbersCsv))</td>
+                        @{
+                            var entryHasMore = item.EntryNumbersCsv != null && TextTruncate.HasMoreEntryNumbers(item.EntryNumbersCsv);
+                        }
+                        @if (entryHasMore)
+                        {
+                            // Two distinct <td> branches (client requirement, 2026-11-30: the
+                            // hover tooltip only applies when there are actually more than 4 entry
+                            // numbers truncated - never for a single Entry Number or 4-or-fewer) -
+                            // not one <td> with a conditional attribute value: Razor's "omit this
+                            // attribute when the value is null" rendering was observed NOT reliably
+                            // omitting data-bs-toggle (it rendered data-bs-toggle="" instead), so
+                            // branching the whole element is the only version confirmed to never
+                            // attach a tooltip when nothing was truncated.
+                            <td class="cell-wrap" data-bs-toggle="tooltip" title="@item.EntryNumbersCsv">@TextTruncate.ForEntryNumberList(item.EntryNumbersCsv!)</td>
+                        }
+                        else
+                        {
+                            <td class="cell-wrap">@(item.EntryNumbersCsv ?? "—")</td>
+                        }
                         @* Acceptance criteria requires the Extraction Status cell to read exactly
                            "Incomplete Extraction." (trailing period) - applied here, display-only.
                            The shared StatusDisplay map is intentionally left unchanged: it also

@@ -21,4 +21,10 @@ public class ManualValidationDocumentDto
     // through this UI, but a document that started as "OTHERS" stays correctable indefinitely,
     // even after being reclassified and saved, so a wrong pick can still be fixed later.
     public bool CanChangeDocumentType { get; set; }
+
+    // True when this document's DocumentsJson entry has "duplicate": 1 - set via the Supporting
+    // Documents table's Duplicate checkbox (ManualValidationService.SetDocumentDuplicateFlagAsync),
+    // never derived/validated from anything else. Excluded from the Ready for Migration payload
+    // (MarkReadyForMigrationAsync) but never removed from the database or this list.
+    public bool IsDuplicate { get; set; }
 }

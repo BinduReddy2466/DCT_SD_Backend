@@ -63,10 +63,17 @@ public class ManualValidationService : IManualValidationService
         // instead of searching one field while rows are grouped/displayed by a different one.
         // The request/query-string field name stays EntryNumbersCsv (no URL/JS contract change);
         // only which database column it searches against has moved.
+        //
+        // Exact match only (client requirement, 2026-11-30: Manual Validation's own Entry Number
+        // filter must return only the exact match, not a partial/substring match - this used to be
+        // Contains(term), the same LIKE '%term%' behavior every other text filter on this page
+        // still deliberately keeps; Entry Number alone was called out to change, so this is the
+        // only filter in this method affected). Still trimmed/case-insensitive, matching every
+        // other filter's comparison style in this method - only Contains -> == changed.
         if (!string.IsNullOrWhiteSpace(request.EntryNumbersCsv))
         {
             var term = request.EntryNumbersCsv.Trim().ToLower();
-            query = query.Where(r => r.EntryNumberRange != null && r.EntryNumberRange.ToLower().Contains(term));
+            query = query.Where(r => r.EntryNumberRange != null && r.EntryNumberRange.ToLower() == term);
         }
 
         if (!string.IsNullOrWhiteSpace(request.Title))
@@ -367,6 +374,11 @@ public class ManualValidationService : IManualValidationService
         var touchedRecordIds = new HashSet<int>();
         try
         {
+            // Computed once, shared by both ApplyDocumentTypeChanges and ApplyDocumentRenames
+            // below (see the comment on ApplyDocumentTypeChanges for why) - both resolve their
+            // own change.Index against this SAME pre-Save snapshot.
+            var combined = BuildCombinedDocuments(group);
+
             if (!string.IsNullOrWhiteSpace(request.DocumentChangesJson))
             {
                 var documentChanges = (JsonSerializer.Deserialize<List<DocumentChangeItemDto>>(request.DocumentChangesJson, JsonOptions) ?? [])
@@ -375,7 +387,19 @@ public class ManualValidationService : IManualValidationService
 
                 if (documentChanges.Count > 0)
                 {
-                    ApplyDocumentTypeChanges(record, group, documentChanges, renamesToRollBack, changeDescriptionsByRecordId, touchedRecordIds);
+                    ApplyDocumentTypeChanges(record, group, combined, documentChanges, renamesToRollBack, changeDescriptionsByRecordId, touchedRecordIds);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.DocumentRenamesJson))
+            {
+                var documentRenames = (JsonSerializer.Deserialize<List<DocumentRenameItemDto>>(request.DocumentRenamesJson, JsonOptions) ?? [])
+                    .Where(c => c.Index > 0 && !string.IsNullOrWhiteSpace(c.FileName))
+                    .ToList();
+
+                if (documentRenames.Count > 0)
+                {
+                    ApplyDocumentRenames(group, combined, documentRenames, changeDescriptionsByRecordId, touchedRecordIds);
                 }
             }
 
@@ -574,16 +598,18 @@ public class ManualValidationService : IManualValidationService
     private static void ApplyDocumentTypeChanges(
         ManualValidationRequest primary,
         List<ManualValidationRequest> group,
+        List<(DocumentJsonItem Item, int OwnerRecordId)> combined,
         List<DocumentChangeItemDto> changes,
         List<(string NewPath, string OriginalPath)> rollbacks,
         Dictionary<int, List<string>> changeDescriptionsByRecordId,
         HashSet<int> touchedRecordIds)
     {
-        // Must match MapToDetail's displayDocuments ordering EXACTLY - change.Index is a 1-based
-        // position in that SAME combined, multi-processing-instance list (BuildCombinedDocuments),
-        // not just the opened record's own instance - a document shown at a given position can
-        // now come from any processing instance in the whole Entry Number group.
-        var combined = BuildCombinedDocuments(group);
+        // `combined` is passed in (not recomputed here) and shared with ApplyDocumentRenames below
+        // - both resolve change.Index against the SAME one pre-Save snapshot (must match
+        // MapToDetail's displayDocuments ordering EXACTLY). Recomputing it independently in each
+        // method would let one method's mutations (either can change RenamedFileName, the sort
+        // key) shift the list's order out from under the other's already-captured Index values
+        // within this same Save, silently targeting the wrong document.
         var instances = PartitionIntoProcessingInstances(group);
         var instanceByRepresentativeId = instances.ToDictionary(inst => inst[0].Id, inst => inst);
 
@@ -705,6 +731,75 @@ public class ManualValidationService : IManualValidationService
         }
     }
 
+    // Applies zero or more pending Image File Name edits in a single Save (client requirement,
+    // 2026-11-30: Edit just makes the name editable - no separate Save/Cancel per row - and this
+    // page's own existing Save button is what actually persists it, same deferred-until-Save
+    // convention ApplyDocumentTypeChanges already uses). Much simpler than that method: only ever
+    // changes the JSON label (RenamedFileName), never the physical file/ImagePath and never the
+    // Duplicate flag, so there's no rollback bookkeeping, no sequence-number scan, and no
+    // cross-instance path-grouping to worry about - just find every copy of the document within
+    // its own processing instance (DocumentIdentityKey, same mechanism ApplyDocumentTypeChanges
+    // uses) and set the new name on each.
+    private static void ApplyDocumentRenames(
+        List<ManualValidationRequest> group,
+        List<(DocumentJsonItem Item, int OwnerRecordId)> combined,
+        List<DocumentRenameItemDto> changes,
+        Dictionary<int, List<string>> changeDescriptionsByRecordId,
+        HashSet<int> touchedRecordIds)
+    {
+        var instances = PartitionIntoProcessingInstances(group);
+        var instanceByRepresentativeId = instances.ToDictionary(inst => inst[0].Id, inst => inst);
+
+        foreach (var change in changes)
+        {
+            if (change.Index - 1 < 0 || change.Index - 1 >= combined.Count)
+            {
+                continue;
+            }
+
+            var trimmed = change.FileName?.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                continue;
+            }
+
+            var (target, ownerRecordId) = combined[change.Index - 1];
+            if (string.Equals(target.RenamedFileName, trimmed, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var instanceMembers = instanceByRepresentativeId[ownerRecordId];
+            var perRecordItems = instanceMembers.Select(r => (RecordId: r.Id, Items: ParseDocumentItems(r.DocumentsJson))).ToList();
+
+            var identityKey = DocumentIdentityKey(target);
+            var originalFileName = target.RenamedFileName;
+            var matchingMembers = perRecordItems
+                .SelectMany(x => x.Items.Select(item => (RecordId: x.RecordId, Item: item)))
+                .Where(x => string.Equals(DocumentIdentityKey(x.Item), identityKey, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            foreach (var (recordId, item) in matchingMembers)
+            {
+                item.RenamedFileName = trimmed;
+                touchedRecordIds.Add(recordId);
+                var descriptions = changeDescriptionsByRecordId.TryGetValue(recordId, out var list) ? list : changeDescriptionsByRecordId[recordId] = [];
+                descriptions.Add($"Supporting Document - Image File Name: Previous = '{FormatValueForHistory(originalFileName)}', Current = '{trimmed}'");
+            }
+
+            foreach (var (recordId, items) in perRecordItems)
+            {
+                if (!touchedRecordIds.Contains(recordId))
+                {
+                    continue;
+                }
+
+                var owner = instanceMembers.First(r => r.Id == recordId);
+                owner.DocumentsJson = JsonSerializer.Serialize(items, JsonOptions);
+            }
+        }
+    }
+
     // Renames one document's physical image file to
     // "<DocumentID>_<DocumentName>_<SequenceNumber><extension>" - SequenceNumber is always one
     // past the highest existing sequence number already used by this record's OTHER documents
@@ -762,6 +857,94 @@ public class ManualValidationService : IManualValidationService
     private static bool IsOthersEligible(DocumentJsonItem item) =>
         string.Equals(item.DocumentId, "OTHERS", StringComparison.OrdinalIgnoreCase)
         || string.Equals(item.DocumentTypeCode, "OTHERS", StringComparison.OrdinalIgnoreCase);
+
+    // Resolves the document shown at `documentId` (1-based position in the combined Supporting
+    // Documents list - same position BuildCombinedDocuments/MapDocuments assign) to every copy of
+    // that exact physical document (DocumentIdentityKey) within its own processing instance - the
+    // same identity/instance-scoping ApplyDocumentTypeChanges already uses for Document Type
+    // corrections, reused here for the Duplicate-flag and filename auto-save actions below (never
+    // crosses into a different processing instance, same reasoning as ApplyDocumentTypeChanges).
+    // PerRecordItems is every row in that instance paired with its own freshly parsed item list
+    // (the same object instances Matches points into) - the caller mutates matched items in place,
+    // then re-serializes every row in PerRecordItems back into its own DocumentsJson.
+    private static (List<DocumentJsonItem> Matches, List<(int RecordId, List<DocumentJsonItem> Items)> PerRecordItems) ResolveDocumentInstance(
+        List<ManualValidationRequest> group, int documentId)
+    {
+        var combined = BuildCombinedDocuments(group);
+        if (documentId < 1 || documentId > combined.Count)
+        {
+            throw new NotFoundException("Supporting document", documentId);
+        }
+
+        var (target, ownerRecordId) = combined[documentId - 1];
+        var instanceMembers = PartitionIntoProcessingInstances(group).First(inst => inst[0].Id == ownerRecordId);
+        var perRecordItems = instanceMembers.Select(r => (RecordId: r.Id, Items: ParseDocumentItems(r.DocumentsJson))).ToList();
+
+        var identityKey = DocumentIdentityKey(target);
+        var matches = perRecordItems
+            .SelectMany(x => x.Items)
+            .Where(item => string.Equals(DocumentIdentityKey(item), identityKey, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (matches.Count == 0)
+        {
+            throw new NotFoundException("Supporting document", documentId);
+        }
+
+        return (matches, perRecordItems);
+    }
+
+    private static void SaveInstanceDocuments(List<ManualValidationRequest> group, List<(int RecordId, List<DocumentJsonItem> Items)> perRecordItems)
+    {
+        foreach (var (recordId, items) in perRecordItems)
+        {
+            var owner = group.First(r => r.Id == recordId);
+            owner.DocumentsJson = JsonSerializer.Serialize(items, JsonOptions);
+        }
+    }
+
+    // Immediate auto-save (client requirement, 2026-11-30) - unlike Document Type corrections,
+    // this is never deferred to the page's own Save button: it loads, mutates, and persists in one
+    // call. Flips every copy of this document within its processing instance (see
+    // ResolveDocumentInstance) so the "identical DocumentsJson across sibling rows" invariant other
+    // code relies on (BuildCombinedDocuments only ever reads the representative's copy) stays true.
+    // Never touches RenamedFileName - a pending filename edit (deferred to the page's own Save
+    // button - see ApplyDocumentRenames) is never clobbered by this.
+    public async Task<ManualValidationDocumentDto[]> SetDocumentDuplicateFlagAsync(int id, int documentId, bool isDuplicate, CancellationToken cancellationToken = default)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        EnsureNotLockedByAnotherUser(record);
+
+        var group = await GetEntryNumberGroupAsync(record, cancellationToken);
+        var (matches, perRecordItems) = ResolveDocumentInstance(group, documentId);
+
+        var wasDuplicate = matches[0].Duplicate == 1;
+        if (wasDuplicate != isDuplicate)
+        {
+            foreach (var item in matches)
+            {
+                item.Duplicate = isDuplicate ? 1 : 0;
+            }
+
+            var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
+            _context.RecordHistory.Add(new RecordHistory
+            {
+                TableName = RecordHistoryTables.ManualValidationRequests,
+                RecordId = record.Id,
+                RefNo = record.RequestNumber,
+                Action = RemarkAction.Saved.ToString(),
+                Remarks = $"Supporting Document '{matches[0].RenamedFileName}' - Duplicate: Previous = '{(wasDuplicate ? "Yes" : "No")}', Current = '{(isDuplicate ? "Yes" : "No")}'",
+                ByUserId = _currentUserService.UserId,
+                ByUsername = displayName ?? "system",
+                CreatedAt = DateTime.UtcNow,
+            });
+
+            SaveInstanceDocuments(group, perRecordItems);
+            await _context.SaveChangesAsync(cancellationToken);
+        }
+
+        return MapDocuments(group);
+    }
 
     // Scans every supporting document across the WHOLE processing instance (every Title Record
     // sharing this document's own OcrExtractionRecordId/folder - see ApplyDocumentTypeChanges's
@@ -1003,7 +1186,12 @@ public class ManualValidationService : IManualValidationService
                 });
             }
 
-            var documentItems = ParseDocumentItems(sibling.DocumentsJson);
+            // Duplicate-flagged documents (client requirement, 2026-11-30) are excluded from every
+            // migration combination's MigrationDocuments here - the one place this app actually
+            // prepares the migration payload (MigrationService never re-reads DocumentsJson, only
+            // these already-created rows) - while staying untouched in sibling.DocumentsJson and in
+            // the verbatim MigrationRecord.DocumentJson copy below.
+            var documentItems = ParseDocumentItems(sibling.DocumentsJson).Where(d => d.Duplicate != 1).ToList();
 
             // One MigrationRecords row per (sibling x split Entry Number Range value) combination
             // (client requirement, 2026-11-12, corrected 2026-11-27 to split the right field) -
@@ -1239,6 +1427,11 @@ public class ManualValidationService : IManualValidationService
         }
     }
 
+    // Plan/Block/Lot deliberately excluded (client requirement, 2026-11-30: these three are now
+    // optional everywhere - never block Ready for Migration, never show the gold "missing" outline,
+    // whether blank or filled). This is the single source of truth both the gold-outline styling
+    // (MapToDetail/MapToListItem) and MarkReadyForMigrationAsync's mandatory-fields gate derive
+    // from, so removing them here alone is sufficient - no other code path validates these fields.
     private static string[] ComputeMissingFields(ManualValidationRequest r)
     {
         var missing = new List<string>();
@@ -1247,9 +1440,6 @@ public class ManualValidationService : IManualValidationService
         if (string.IsNullOrWhiteSpace(r.EntryNumberRange)) missing.Add("entry");
         if (string.IsNullOrWhiteSpace(r.Title)) missing.Add("title");
         if (r.TitleType is null) missing.Add("titleType");
-        if (string.IsNullOrWhiteSpace(r.Plan)) missing.Add("plan");
-        if (string.IsNullOrWhiteSpace(r.Block)) missing.Add("block");
-        if (string.IsNullOrWhiteSpace(r.Lot)) missing.Add("lot");
         if (string.IsNullOrWhiteSpace(r.TitleSequence)) missing.Add("titleSequence");
         return missing.ToArray();
     }
@@ -1297,14 +1487,6 @@ public class ManualValidationService : IManualValidationService
 
     private static ManualValidationDetailDto MapToDetail(ManualValidationRequest primary, List<ManualValidationRequest> group)
     {
-        // Supporting Documents are now consolidated across every processing instance in the
-        // Level-1 Entry Number group (2026-11-16) - see BuildCombinedDocuments. Previously this
-        // read only the opened record's own DocumentsJson; that was correct when a group could
-        // only ever represent one physical folder, but silently discarded other processing
-        // instances' documents once the same Entry Number could legitimately be processed more
-        // than once under a different folder.
-        var displayDocuments = BuildCombinedDocuments(group);
-
         return new ManualValidationDetailDto
         {
             Id = primary.Id,
@@ -1342,16 +1524,24 @@ public class ManualValidationService : IManualValidationService
                     .Where(f => f is "title" or "titleType" or "plan" or "block" or "lot" or "titleSequence")
                     .ToArray(),
             }).ToArray(),
-            Documents = displayDocuments.Select((x, index) => new ManualValidationDocumentDto
-            {
-                Id = index + 1,
-                DocumentId = x.Item.DocumentId,
-                DocumentName = x.Item.DocumentName,
-                RenamedFileName = x.Item.RenamedFileName,
-                CanChangeDocumentType = IsOthersEligible(x.Item),
-            }).ToArray(),
+            Documents = MapDocuments(group),
         };
     }
+
+    // Supporting Documents are consolidated across every processing instance in the Level-1 Entry
+    // Number group (2026-11-16) - see BuildCombinedDocuments. Extracted out of MapToDetail
+    // (2026-11-30) so SetDocumentDuplicateFlagAsync can return the same freshly-recomputed shape
+    // after its auto-save, without duplicating this projection.
+    private static ManualValidationDocumentDto[] MapDocuments(List<ManualValidationRequest> group) =>
+        BuildCombinedDocuments(group).Select((x, index) => new ManualValidationDocumentDto
+        {
+            Id = index + 1,
+            DocumentId = x.Item.DocumentId,
+            DocumentName = x.Item.DocumentName,
+            RenamedFileName = x.Item.RenamedFileName,
+            CanChangeDocumentType = IsOthersEligible(x.Item),
+            IsDuplicate = x.Item.Duplicate == 1,
+        }).ToArray();
 
     // Raw parse of one row's own DocumentsJson - {documentId, documentTypeCode, documentName,
     // originalFileName, renamedFileName, imagePath} per item - in storage order, unsorted.
@@ -1423,11 +1613,23 @@ public class ManualValidationService : IManualValidationService
         public string RenamedFileName { get; set; } = string.Empty;
         public string? ImagePath { get; set; }
 
-        // Every DocumentsJson property not modeled above (e.g. titleNumber, plan, block, lot,
-        // duplicate, and any legacy isDuplicate value from before the Duplicate checkbox feature
-        // was removed) - captured here purely so re-serializing this item (ApplyDocumentTypeChanges)
-        // round-trips them unchanged instead of silently dropping them; nothing in this service
-        // ever reads or writes through this bag directly.
+        // 1 = marked duplicate, 0/null = not (client requirement, 2026-11-30 - re-introduced after
+        // an earlier "yes"/"no" version of this same idea, added 2026-10-08, was lost as a side
+        // effect of the unrelated processing-instance-consolidation refactor on 2026-11-20; this is
+        // a fresh int-typed implementation against the current architecture, not a revert). Set via
+        // the Supporting Documents table's Duplicate checkbox (SetDocumentDuplicateFlagAsync) and
+        // consumed by MarkReadyForMigrationAsync to exclude flagged documents from every migration
+        // combination's MigrationDocuments, while leaving them in this JSON and in
+        // MigrationRecord.DocumentJson's own verbatim copy untouched.
+        public int? Duplicate { get; set; }
+
+        // Every DocumentsJson property not modeled above (e.g. titleNumber, plan, block, lot, and
+        // any legacy "isDuplicate" yes/no value from the 2026-10-08..2026-11-20 window, which is a
+        // different property from Duplicate above and is never read as authoritative) - captured
+        // here purely so re-serializing this item (ApplyDocumentTypeChanges,
+        // SetDocumentDuplicateFlagAsync, ApplyDocumentRenames) round-trips them unchanged instead
+        // of silently dropping them; nothing in this service ever reads or writes through this bag
+        // directly.
         [JsonExtensionData]
         public Dictionary<string, JsonElement>? ExtensionData { get; set; }
     }

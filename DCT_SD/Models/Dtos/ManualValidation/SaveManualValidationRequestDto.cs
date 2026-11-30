@@ -19,4 +19,14 @@ public class SaveManualValidationRequestDto
     // the same synthesized 1-based position as ManualValidationDocumentDto.Id (a position in the
     // group's merged/de-duplicated Supporting Documents list, not any single row's own list).
     public string? DocumentChangesJson { get; set; }
+
+    // Zero or more pending Image File Name edits, submitted only as part of Save (client
+    // requirement, 2026-11-30: no separate Save/Cancel per row - Edit just makes the name
+    // editable, and the existing page-level Save button is what actually persists it, same
+    // deferred-until-Save convention as DocumentChangesJson above). JSON-serialized client-side
+    // as an array of {index, fileName}; index is the same synthesized 1-based position as
+    // ManualValidationDocumentDto.Id. Only the display label (RenamedFileName) changes - never
+    // the physical file or ImagePath, and never the Duplicate flag (that one stays its own
+    // separate, genuinely immediate auto-save - see ManualValidationController.ToggleDocumentDuplicate).
+    public string? DocumentRenamesJson { get; set; }
 }

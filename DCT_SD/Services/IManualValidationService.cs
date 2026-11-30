@@ -51,4 +51,10 @@ public interface IManualValidationService
     /// OpenForEditAsync's Documents list). Returns null if the record, or a document at that
     /// position, doesn't exist.
     Task<string?> GetDocumentImagePathAsync(int id, int documentId, CancellationToken cancellationToken = default);
+
+    /// Immediate auto-save (client requirement, 2026-11-30): flips the Duplicate flag on the
+    /// document at the given 1-based combined-list position and every identical copy of it within
+    /// its own processing instance, persists right away, and returns the freshly recomputed
+    /// Documents list. Never deferred to SaveAsync's own Save button.
+    Task<ManualValidationDocumentDto[]> SetDocumentDuplicateFlagAsync(int id, int documentId, bool isDuplicate, CancellationToken cancellationToken = default);
 }

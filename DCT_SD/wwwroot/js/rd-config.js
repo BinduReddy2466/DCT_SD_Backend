@@ -99,12 +99,46 @@
       var rootPathErrorEl = document.querySelector('[data-valmsg-for="RootPathForm.RootPath"]');
       var remarksErrorEl = document.querySelector('[data-valmsg-for="RootPathForm.Remarks"]');
 
+      // Auto-dismiss, 4 seconds (client requirement, 2026-11-30 - same duration as toast.js's
+      // validation-style messages), for these two inline asp-validation-for spans - these are
+      // deliberately NOT toasts (see the comment above this block: "Messages are written
+      // directly into the existing asp-validation-for spans - no popup/alert/toast"), so
+      // toast.js's own fix never reaches them; this is the equivalent fix for that different
+      // mechanism. Covers both paths that can populate one of these spans: setFieldError below
+      // (the client-side "required" checks on submit) and a message the SERVER already rendered
+      // into the span on page load (e.g. RdConfigController.UpdateRootPath's "The selected Root
+      // Source Path is the same as the current configuration..." re-render) - see the
+      // DOMContentLoaded check further down for the latter. Never removes/disables the message
+      // itself or the validation it represents - only clears its text after the timer, exactly
+      // like a toast's own auto-dismiss; resubmitting still re-shows it immediately if the field
+      // is still invalid.
+      var fieldErrorTimers = new WeakMap();
+      var scheduleFieldErrorAutoClear = function (el) {
+        if (!el) return;
+        var existing = fieldErrorTimers.get(el);
+        if (existing) clearTimeout(existing);
+        fieldErrorTimers.set(el, setTimeout(function () {
+          el.textContent = '';
+          el.classList.remove('field-validation-error');
+          el.classList.add('field-validation-valid');
+        }, 4000));
+      };
+
       var setFieldError = function (el, message) {
         if (!el) return;
         el.textContent = message || '';
         el.classList.toggle('field-validation-error', !!message);
         el.classList.toggle('field-validation-valid', !message);
+        if (message) scheduleFieldErrorAutoClear(el);
       };
+
+      // Server-rendered error already present when this page loaded (a full-page re-render from
+      // RdConfigController.UpdateRootPath, not a client-side check) - never auto-dismissed until
+      // now. setFieldError isn't involved here since Razor's asp-validation-for tag helper wrote
+      // this text directly into the span before any JS ran.
+      [rootPathErrorEl, remarksErrorEl].forEach(function (el) {
+        if (el && el.textContent.trim().length > 0) scheduleFieldErrorAutoClear(el);
+      });
 
       document.addEventListener('submit', function (e) {
         if (e.target !== updateRootPathForm) return;
