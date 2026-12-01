@@ -43,7 +43,29 @@ public class ManualValidationService : IManualValidationService
 
         if (excludeReadyForMigration)
         {
-            query = query.Where(r => r.Status != ManualValidationStatus.ReadyForMigration);
+            // Status flips to ReadyForMigration for every sibling in the Entry-Number group the
+            // moment ANY of them gets its first combination created (MarkReadyForMigrationAsync
+            // creates every missing combination for the WHOLE group on one click), not once every
+            // combination across the group has actually been queued - with N combinations that's
+            // still true after just the first of N "Ready for Migration" clicks. Status alone
+            // would hide the record from this list long before the remaining combinations are
+            // even attempted, so also keep it visible while ANY sibling sharing this row's
+            // (RdCode, EntryNumberRange) group still has a MigrationRecord sitting at
+            // ProcessingStatus == null (not yet claimed for processing) - the same group scope,
+            // and the same "still eligible" definition, MarkReadyForMigrationAsync itself uses to
+            // decide whether there's a next combination to queue (see GetEntryNumberGroupAsync).
+            // A blank RdCode/EntryNumberRange never groups (see GroupMatchingRecords), so that
+            // case falls back to the row's own RequestNumber only. Works for any number of
+            // combinations and any number of siblings; the record only drops off once every
+            // combination across the whole group has at least been claimed/attempted.
+            query = query.Where(r => r.Status != ManualValidationStatus.ReadyForMigration
+                || _context.MigrationRecords.Any(m => m.ProcessingStatus == null
+                    && (m.RequestNumber == r.RequestNumber
+                        || (r.RdCode != null && r.EntryNumberRange != null
+                            && _context.ManualValidationRequests.Any(sib =>
+                                sib.RequestNumber == m.RequestNumber
+                                && sib.RdCode == r.RdCode
+                                && sib.EntryNumberRange == r.EntryNumberRange)))));
         }
 
         if (!string.IsNullOrWhiteSpace(request.RdCode))
