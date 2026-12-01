@@ -23,10 +23,11 @@ public enum MigrationDocumentStatus
     // is kept, this DCT-SD image is never migrated) - see MigrationService.ConfirmDuplicateAsync.
     ConfirmedDuplicate = 6,
 
-    // Still classified "Others" at submission time - excluded from the SD Auto Conversion request
-    // entirely (never attempted), not merely a failure. Becomes correctable again (and no longer
-    // NotApplicable) via the existing Document Type correction flow, same as any other
-    // CodeLookupId-null document.
+    // Changed 2026-12-01: an "Others"/unclassified document is now submitted to the API like any
+    // other document (previously excluded entirely and auto-marked NotApplicable without ever
+    // being sent). This status is now set instead when the API itself reports Status "N/A" for
+    // that document - it was never filed anywhere on PHILARIS-RD, but that's an expected outcome
+    // for an unclassified document, not a failure (see MigrationService.UpsertNotApplicableDocument).
     NotApplicable = 7,
 
     // Created the moment this record enters Migration Monitoring, before the external API is ever

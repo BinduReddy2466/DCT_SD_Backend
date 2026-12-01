@@ -21,6 +21,10 @@ public class MigrationDetailDto
     public string? MigrationType { get; set; }
     public string? ProcessedBy { get; set; }
     public string? RangeEntryNumber { get; set; }
+    // The full EntryNumberRange string this combination's RangeEntryNumber was split from (added
+    // 2026-12-01) - shown under the "Range Entry Number" field, while RangeEntryNumber (the
+    // single split value) is shown under "Entry Number" instead.
+    public string? EntryNumberRangeCsv { get; set; }
     public string? ReasonForFailing { get; set; }
     public string? TargetSystemValidation { get; set; }
     public string? TargetSystemActivationStatus { get; set; }

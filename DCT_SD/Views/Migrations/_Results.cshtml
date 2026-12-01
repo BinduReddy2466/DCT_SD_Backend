@@ -42,8 +42,11 @@
                         <td>@item.MigrationDate.ToLocalDisplay().ToString("MM/dd/yyyy h:mm tt")</td>
                         <td>@item.RdCode</td>
                         <td>@item.RdName</td>
-                        <td class="cell-wrap" title="@(item.EntryNumbersCsv ?? "—")">@(item.EntryNumbersCsv is null ? "—" : TextTruncate.ForDisplay(item.EntryNumbersCsv))</td>
+                        @* Swapped 2026-12-01 to match the column names: "Entry Number" = this one
+                           specific split value; "Range Entry Number" = the full range string it
+                           was split from. *@
                         <td>@(item.RangeEntryNumber ?? "N/A")</td>
+                        <td class="cell-wrap" title="@(item.EntryNumberRangeCsv ?? "—")">@(item.EntryNumberRangeCsv is null ? "—" : TextTruncate.ForDisplay(item.EntryNumberRangeCsv))</td>
                         <td>@(item.TargetSystemValidation ?? "—")</td>
                         <td>
                             @if (string.IsNullOrEmpty(migrationStatusDisplay))

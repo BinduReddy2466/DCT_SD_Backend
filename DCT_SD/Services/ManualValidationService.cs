@@ -1250,6 +1250,11 @@ public class ManualValidationService : IManualValidationService
                     // EntryNumbersCsv, is what's unique per combination, sent to the external API,
                     // and used to group Associated Title Records for the same Entry Number Range.
                     RangeEntryNumber = rangeValue,
+                    // The full EntryNumberRange string this rangeValue was split from, copied
+                    // verbatim (added 2026-12-01) - distinct from EntryNumbersCsv above since
+                    // EntryNumberRange can have been corrected by the user (Manual Validation Save)
+                    // since this sibling's original OCR extraction, while EntryNumbersCsv never is.
+                    EntryNumberRangeCsv = sibling.EntryNumberRange,
                 };
 
                 // One MigrationDocuments row per supporting document, created immediately - not

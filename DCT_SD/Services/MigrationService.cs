@@ -146,6 +146,7 @@ public class MigrationService : IMigrationService
             MigrationType = r.MigrationType?.ToString(),
             ProcessedBy = r.ProcessedByUsername,
             RangeEntryNumber = NormalizeEntryNumberRange(r.RangeEntryNumber),
+            EntryNumberRangeCsv = NormalizeEntryNumberRange(r.EntryNumberRangeCsv),
             ReasonForFailing = r.LastFailureReason,
             TargetSystemValidation = r.TargetSystemValidation,
             TargetSystemActivationStatus = r.TargetSystemActivationStatus,
@@ -157,7 +158,11 @@ public class MigrationService : IMigrationService
             // disable View/Reprocess identically - there is no "Initiate Migration" button left
             // anywhere on this page for a human to act on either one from here.
             CanView = consolidatedStatus is not ("Ready for Migration" or "Migrating"),
-            CanReprocess = r.ProcessingStatus is MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending,
+            // Also true when SdStatus is Failed (changed 2026-12-01) - see Details.cshtml's
+            // canReprocess for why: a record already showing "Migrated" (partial document
+            // success) can still have a document that needs retrying.
+            CanReprocess = r.ProcessingStatus is MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending
+                || r.SdStatus == SupportingDocumentStatus.Failed,
         };
     }
 
@@ -452,25 +457,30 @@ public class MigrationService : IMigrationService
             // below - the row being updated IS the row that was submitted.
             var documents = tracked.Documents.OrderBy(d => d.Id).ToList();
 
-            // A document still classified "Others" has CodeLookupId == null (set at creation,
-            // kept in sync by Document Type correction) - never submitted to the SD Auto
-            // Conversion API at all (spec: "N/A - the image was identified as 'Others' and was
-            // not migrated to PHILARIS-RD").
-            var documentsToSubmit = documents.Where(d => d.CodeLookupId is not null).ToList();
+            // Changed 2026-12-01: a document still classified "Others" (CodeLookupId == null) is
+            // now submitted to the SD Auto Conversion API too, same as any classified document -
+            // sent with DocumentId = d.DocumentName (the literal "OTHERS" marker, same value this
+            // column already holds for an unclassified document), and whatever the API returns for
+            // it (Inserted/Duplicate SD/missing-unrecognized) is saved and displayed exactly like
+            // any other document. Previously these were excluded entirely and auto-marked N/A
+            // (client requirement at the time) - that exclusion no longer applies.
+            //
+            // Still excludes anything already resolved by a PRIOR attempt (Migrated/DuplicateSd/
+            // Overwritten/InsertedAsNew/ConfirmedDuplicate) - a Reprocess only resubmits documents
+            // still Pending (never attempted) or Failed (missing/unrecognized last time), not ones
+            // that already succeeded. On the very first attempt this is a no-op (every document
+            // starts at Status = Pending, per ManualValidationService.MarkReadyForMigrationAsync).
+            var documentsToSubmit = documents
+                .Where(d => d.Status is MigrationDocumentStatus.Pending or MigrationDocumentStatus.Failed)
+                .ToList();
 
             if (documentsToSubmit.Count == 0)
             {
-                // Nothing can be submitted - every document is still Others. No API call to make,
-                // and no failure either - as "done" as the system can make it without a human
-                // first correcting at least one Document Type (still possible afterward via
-                // Migration Details' Document Type correction, which targets any document with a
-                // null CodeLookupId - NotApplicable rows qualify).
-                foreach (var document in documents)
-                {
-                    UpsertNotApplicableDocument(document);
-                }
-
-                // No API call was made - nothing to merge into Document_Json, left exactly as it was.
+                // Nothing left eligible to resubmit (every document already resolved from a prior
+                // attempt) - defensive only, since InitiateMigrationAsync/ReprocessAsync both
+                // already reject a record with zero documents before reaching here, and Reprocess
+                // itself is only reachable while something is still Pending/Failed. No API call to
+                // make here; just leave every document exactly as it already is.
                 tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
                 tracked.ProcessingCompletedAt = DateTime.UtcNow;
                 tracked.MigratedToRdName = tracked.RdName;
@@ -544,6 +554,20 @@ public class MigrationService : IMigrationService
                 var submitted = request.SupportingDocuments[i];
                 var image = i < images.Count ? images[i] : null;
 
+                // An "Others"/unclassified document (sent with DocumentId "OTHERS" - see
+                // documentsToSubmit above) is expected to come back with Status "N/A" rather than
+                // Inserted/Duplicate SD, since the API never actually filed it anywhere - this is a
+                // genuine, expected outcome, not a failure, so it doesn't count toward
+                // missingOrUnrecognized and doesn't block the record from reading "Migrated".
+                // (Unconfirmed against a real response sample as of 2026-12-01 - verify the exact
+                // status string once the client's Dev environment actually returns one.)
+                if (image is not null && string.Equals(image.Status, "N/A", StringComparison.OrdinalIgnoreCase))
+                {
+                    recognizedCount++;
+                    UpsertNotApplicableDocument(document, image);
+                    continue;
+                }
+
                 if (image is null || (image.Status != "Inserted" && image.Status != "Duplicate SD"))
                 {
                     missingOrUnrecognized.Add(submitted.DocumentId);
@@ -583,13 +607,26 @@ public class MigrationService : IMigrationService
             // the original supporting-document information rather than overwriting it.
             tracked.DocumentJson = MergeDocumentJsonWithApiResponse(tracked.DocumentJson, result.Response);
 
-            if (recognizedCount == documentsToSubmit.Count && recognizedCount > 0)
+            // Changed 2026-12-01: the Entry/Title combination now shows "Migrated" as soon as AT
+            // LEAST ONE submitted document succeeds, not only when every document succeeds - only
+            // a complete wipeout (recognizedCount == 0) still counts as this combination's own
+            // attempt failing outright. A still-failed document isn't silently dropped though -
+            // LastFailureReason keeps recording it, and the Reprocess button's own visibility now
+            // comes from SdStatus == Failed (RecalculateSupportingDocumentStatusAsync below, set
+            // whenever any document is Failed) rather than from this ProcessingStatus, specifically
+            // so a document can still be retried after the record itself already reads "Migrated".
+            if (recognizedCount > 0)
             {
                 tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
                 tracked.ProcessingCompletedAt = now;
                 tracked.MigratedToRdName = tracked.RdName;
                 tracked.TargetSystemActivationStatus = "Activated";
                 tracked.TitleTargetSystemValidation = await ComputeTitleTargetSystemValidationAsync(tracked, cancellationToken);
+                tracked.LastFailureReason = recognizedCount < documentsToSubmit.Count
+                    ? Truncate(
+                        $"{missingOrUnrecognized.Count} of {documentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
+                        500)
+                    : null;
             }
             else
             {
@@ -1124,8 +1161,10 @@ public class MigrationService : IMigrationService
     // API-call-level failure - network/timeout/incomplete response - as opposed to Failed, reserved
     // for genuinely bad data: no supporting documents, an invalid Title Sequence) - without this,
     // such a row would be stuck forever with no way to resubmit it. Claims it itself (same
-    // atomic-claim shape as InitiateMigrationAsync) and reuses the same ProcessMigrationAsync core -
-    // identical regardless of origin.
+    // atomic-claim shape as InitiateMigrationAsync) and reuses the same ProcessMigrationAsync core.
+    // Only documents still Pending/Failed are resubmitted (see ProcessMigrationAsync's
+    // documentsToSubmit filter) - a document that already succeeded on a prior attempt
+    // (Migrated/DuplicateSd/etc.) is left untouched, not resent.
     public async Task<MigrationDetailDto> ReprocessAsync(int id, string remarks, CancellationToken cancellationToken = default)
     {
         // Mandatory (spec: Reprocess Failed Migration), but no minimum length - unlike Insert as
@@ -1158,7 +1197,13 @@ public class MigrationService : IMigrationService
 
         var claimedAt = DateTime.UtcNow;
         var claimed = await _context.MigrationRecords
-            .Where(m => m.Id == id && (m.ProcessingStatus == MigrationProcessingStatus.Failed || m.ProcessingStatus == MigrationProcessingStatus.RetryPending))
+            // Also claims a Completed record whose SdStatus is Failed (changed 2026-12-01) -
+            // matches the Reprocess button's own visibility rule (Details.cshtml's canReprocess /
+            // MapToListItem's CanReprocess) now that partial document success already shows
+            // "Migrated" instead of waiting for every document to succeed.
+            .Where(m => m.Id == id && (m.ProcessingStatus == MigrationProcessingStatus.Failed
+                || m.ProcessingStatus == MigrationProcessingStatus.RetryPending
+                || (m.ProcessingStatus == MigrationProcessingStatus.Completed && m.SdStatus == SupportingDocumentStatus.Failed)))
             .ExecuteUpdateAsync(s => s
                 .SetProperty(m => m.ProcessingStatus, MigrationProcessingStatus.Processing)
                 .SetProperty(m => m.ProcessingStartedAt, claimedAt)
@@ -1189,7 +1234,13 @@ public class MigrationService : IMigrationService
             RecordId = id,
             RefNo = record.RequestNumber,
             Action = "Reprocess Migration",
-            Remarks = record.ProcessingStatus == MigrationProcessingStatus.Completed
+            // Checks SdStatus, not just ProcessingStatus == Completed (changed 2026-12-01) - a
+            // reprocess attempt that resubmitted 2 still-failed documents and only fixed 1 of them
+            // now leaves the record at ProcessingStatus = Completed (partial success already shows
+            // "Migrated"), but SdStatus stays Failed for the one that's still broken - that attempt
+            // did NOT fully complete, so it must still log the "did not complete" outcome (spec:
+            // "record the failed reprocessing attempt in Action History"), not a clean success line.
+            Remarks = record.ProcessingStatus == MigrationProcessingStatus.Completed && record.SdStatus != SupportingDocumentStatus.Failed
                 ? trimmedRemarks
                 : Truncate($"{trimmedRemarks} | Outcome: Reprocess attempt did not complete. Previous failure reason: {(string.IsNullOrWhiteSpace(previousFailureReason) ? "(none)" : previousFailureReason)} | Latest failure reason: {record.LastFailureReason}", 500),
             ByUserId = _currentUserService.UserId,
@@ -1362,6 +1413,7 @@ public class MigrationService : IMigrationService
         MigrationType = r.MigrationType?.ToString(),
         ProcessedBy = r.ProcessedByUsername,
         RangeEntryNumber = NormalizeEntryNumberRange(r.RangeEntryNumber),
+        EntryNumberRangeCsv = NormalizeEntryNumberRange(r.EntryNumberRangeCsv),
         ReasonForFailing = r.LastFailureReason,
         TargetSystemValidation = r.TargetSystemValidation,
         TargetSystemActivationStatus = r.TargetSystemActivationStatus,
@@ -1531,6 +1583,21 @@ public class MigrationService : IMigrationService
         };
     }
 
+    // An "Others"/unclassified document the API itself reported "N/A" for (never actually filed
+    // anywhere on PHILARIS-RD) - not a failure, so no ReasonForFailing, but nothing was really
+    // filed either, so no DestinationPath/TargetSystemValidation (there's nothing to compare
+    // against for the Duplicate SD viewer, and no "Existing"/"Not Existing" concept applies).
+    private static void UpsertNotApplicableDocument(MigrationDocument document, SdAutoConversionImageDto image)
+    {
+        document.FileName = !string.IsNullOrWhiteSpace(image.FileName) ? image.FileName : Path.GetFileName(document.SourceImagePath) ?? document.FileName;
+        document.Status = MigrationDocumentStatus.NotApplicable;
+        document.ReasonForFailing = null;
+        document.DestinationPath = null;
+        document.SizeBytes = image.SizeBytes;
+        document.Sequence = image.Sequence;
+        document.TargetSystemValidation = null;
+    }
+
     // A document the API never recognized - Status = Failed, ReasonForFailing set - mirrors
     // SystemMigrationService.UpsertFailedMigrationDocument.
     private static void UpsertFailedMigrationDocument(MigrationDocument document, string reason)
@@ -1541,19 +1608,6 @@ public class MigrationService : IMigrationService
         document.SizeBytes = null;
         document.Sequence = null;
         // No recognized image status to map from - leave unassigned rather than guessing.
-        document.TargetSystemValidation = null;
-    }
-
-    // Still classified "Others" (CodeLookupId null) - never submitted to the API at all (see
-    // InitiateMigrationAsync), so there is no response image to update from.
-    private static void UpsertNotApplicableDocument(MigrationDocument document)
-    {
-        document.Status = MigrationDocumentStatus.NotApplicable;
-        document.ReasonForFailing = null;
-        document.DestinationPath = null;
-        document.SizeBytes = null;
-        document.Sequence = null;
-        // Never submitted to the API at all - no validation to report.
         document.TargetSystemValidation = null;
     }
 

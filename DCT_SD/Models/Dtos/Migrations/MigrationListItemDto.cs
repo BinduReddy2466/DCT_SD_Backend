@@ -20,6 +20,10 @@ public class MigrationListItemDto
     public string? MigrationType { get; set; }
     public string? ProcessedBy { get; set; }
     public string? RangeEntryNumber { get; set; }
+    // The full EntryNumberRange string this combination's RangeEntryNumber was split from (added
+    // 2026-12-01) - shown under the "Range Entry Number" column, while RangeEntryNumber (the
+    // single split value) is shown under "Entry Number" instead.
+    public string? EntryNumberRangeCsv { get; set; }
     public string? ReasonForFailing { get; set; }
     public string? TargetSystemValidation { get; set; }
     public string? TargetSystemActivationStatus { get; set; }
@@ -32,10 +36,10 @@ public class MigrationListItemDto
     // there's nothing a View would show that isn't already visible from the list itself.
     public bool CanView { get; set; }
 
-    // Reprocess is only ever valid for ProcessingStatus = Failed (see
-    // MigrationService.ReprocessAsync's own claim condition) - NOT RetryPending, even though both
-    // consolidate to the same "Failed Migration" MigrationStatus display text above. Computed
-    // separately so the list row's Reprocess button is offered only when it would actually
-    // succeed, mirroring Details.cshtml's own canReprocess.
+    // Valid for ProcessingStatus = Failed or RetryPending, or for a Completed record whose
+    // SdStatus is still Failed (changed 2026-12-01 - partial document success already shows
+    // "Migrated" instead of waiting for every document to succeed). Computed separately so the
+    // list row's Reprocess button is offered only when it would actually succeed, mirroring
+    // Details.cshtml's own canReprocess.
     public bool CanReprocess { get; set; }
 }

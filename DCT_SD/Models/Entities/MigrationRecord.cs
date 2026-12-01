@@ -82,6 +82,16 @@ public class MigrationRecord
     // ManualValidationRequests, never the OcrExtractionRecords row it came from.
     public string? RangeEntryNumber { get; set; }
 
+    // Added 2026-12-01: the FULL EntryNumberRange string (e.g. "6138,5816,5817,5818") copied
+    // verbatim from the originating sibling at the moment this combination was created - distinct
+    // from EntryNumbersCsv above, which is the OCR-original value that's never rewritten even
+    // after a user corrects EntryNumberRange via Manual Validation's Save. Display-only ("Range
+    // Entry Number" column/Details page), never split, never sent to the external API - the
+    // per-combination split value is RangeEntryNumber above, now shown under "Entry Number"
+    // instead (Migration Monitoring's two columns were swapped to match their names: "Entry
+    // Number" = one specific number, "Range Entry Number" = the full range it came from).
+    public string? EntryNumberRangeCsv { get; set; }
+
     public OcrExtractionRecord? OcrExtractionRecord { get; set; }
     public ICollection<MigrationDocument> Documents { get; set; } = new List<MigrationDocument>();
 }

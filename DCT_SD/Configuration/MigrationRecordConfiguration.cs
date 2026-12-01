@@ -60,6 +60,7 @@ public class MigrationRecordConfiguration : IEntityTypeConfiguration<MigrationRe
         // UK_MigrationRecords_01 below, which NVARCHAR(MAX) cannot be. Same reasoning as
         // EntryNumbersCsv's own HasMaxLength(200) above.
         builder.Property(r => r.RangeEntryNumber).HasMaxLength(200);
+        builder.Property(r => r.EntryNumberRangeCsv).HasMaxLength(200);
 
         // Composite, not single-column: several rows now legitimately share one RequestNumber -
         // one MigrationRecords row is created per (sibling x split Entry Number Range value)

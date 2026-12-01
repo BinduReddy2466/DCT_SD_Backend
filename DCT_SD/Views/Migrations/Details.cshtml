@@ -14,15 +14,22 @@
     // Failed and RetryPending both display as the same "Failed Migration" consolidated status
     // (ConsolidatedMigrationStatus) - Reprocess is the only way left to retry either, now that
     // Initiate Migration no longer exists on this page (client requirement, 2026-11-27).
-    var canReprocess = Model.ProcessingStatus is "Failed" or "RetryPending";
+    // Also shown when SdStatus is "Failed" (changed 2026-12-01) - the record itself can already
+    // read "Migrated" (at least one document succeeded), but one or more documents still didn't,
+    // and SdStatus flips to "Failed" the moment ANY document is Failed regardless of the others -
+    // so this is still the only way left to retry just that document (see ProcessMigrationAsync's
+    // documentsToSubmit filter, which only resubmits non-succeeded documents).
+    var canReprocess = Model.ProcessingStatus is "Failed" or "RetryPending" || Model.SdStatus == "Failed";
 
     var sdStatusDisplay = string.IsNullOrEmpty(Model.SdStatus) ? null : StatusDisplay.SdStatusToDisplay(Model.SdStatus);
 
     var fields = new (string Label, string? Value, bool IsChip)[]
     {
         ("Migration Date", Model.MigrationDate.ToLocalDisplay().ToString("MM/dd/yyyy h:mm tt"), false),
-        ("Entry Number", Model.EntryNumbersCsv, false),
-        ("Range Entry Number", Model.RangeEntryNumber, false),
+        // Swapped 2026-12-01 to match the column names: "Entry Number" = this one specific split
+        // value; "Range Entry Number" = the full range string it was split from.
+        ("Entry Number", Model.RangeEntryNumber, false),
+        ("Range Entry Number", Model.EntryNumberRangeCsv, false),
         ("Target System Validation", Model.TargetSystemValidation, false),
         ("Migration Status", migrationStatusDisplay, false),
         ("Supporting Document Status", sdStatusDisplay, false),

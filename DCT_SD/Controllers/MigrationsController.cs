@@ -211,7 +211,10 @@ public class MigrationsController : Controller
             return Json(new
             {
                 success = true,
-                message = detail.ProcessingStatus == "Completed"
+                // Also checks SdStatus (changed 2026-12-01) - a partial-success reprocess attempt
+                // already shows ProcessingStatus = Completed ("Migrated"), but if SdStatus is still
+                // Failed, at least one document in this attempt genuinely didn't resolve.
+                message = detail.ProcessingStatus == "Completed" && detail.SdStatus != "Failed"
                     ? "This Entry Record was reprocessed successfully."
                     : "Reprocess attempt did not complete - see Reason for Failing.",
             });
