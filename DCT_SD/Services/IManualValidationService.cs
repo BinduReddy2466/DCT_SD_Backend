@@ -27,17 +27,15 @@ public interface IManualValidationService
     // Replaces the old "Migrate" action: marks every sibling in the Entry Number group Status as
     // ReadyForMigration, records it in Action History, and ensures one MigrationRecords row exists
     // per (sibling x split Entry Number Range value) combination (MigrationType=ManualValidation)
-    // so each becomes visible on Migration Monitoring. Idempotent - safe to call on every click,
-    // only the combinations that don't exist yet are created. Never sets MigratedAt itself here -
-    // that's stamped later, per sibling, by MigrationService once every one of that sibling's
-    // combinations has genuinely finished migrating (see
-    // MarkManualValidationRequestMigratedIfCompleteAsync). Returns the id of the single next
-    // not-yet-attempted combination to initiate in the background (null if every combination
-    // already exists and has been attempted) and whether it's the last one remaining (client
-    // requirement, 2026-11-27/28: one button, clicked repeatedly, advances exactly one combination
-    // per click - combinations are never displayed individually on this page - and the caller
-    // redirects away once the last one has been queued, instead of staying on this page).
-    Task<(int? NextEligibleId, bool IsLastCombination)> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default);
+    // so each becomes visible on Migration Monitoring. Idempotent - safe to call again, only the
+    // combinations that don't exist yet are created. Never sets MigratedAt itself here - that's
+    // stamped later, per sibling, by MigrationService once every one of that sibling's combinations
+    // has genuinely finished migrating (see MarkManualValidationRequestMigratedIfCompleteAsync).
+    // Returns every not-yet-attempted combination id across the whole group (empty if every
+    // combination already exists and has been attempted) - changed 2026-12-01 from "the single next
+    // one" so one click can queue every remaining combination in the group at once instead of
+    // requiring one click per combination.
+    Task<IReadOnlyList<int>> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default);
     Task<TitleSequenceDto> RetrieveTitleSequenceAsync(RetrieveTitleSequenceRequestDto request, CancellationToken cancellationToken = default);
 
     // Persists a Title Sequence value the user picked from the "Repeating Title Number" modal

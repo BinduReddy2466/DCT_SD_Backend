@@ -919,13 +919,12 @@
     // before marking the record ready, matching the old Migrate flow's behavior; Cancel performs
     // no server call at all - the record's Status is left exactly as it was.
     //
-    // One button, clicked repeatedly (client requirement, 2026-11-27): each click advances exactly
-    // one Entry-Number-Range x Title-Sequence combination - combinations are never displayed
-    // individually on this page (see them on Migration Monitoring instead). The server itself
-    // picks which combination comes next; this button just keeps re-confirming and re-posting
-    // until the server reports nothing eligible remains. A full page reload after each click
-    // (rather than redirecting away, like the old one-shot flow did) keeps this record's own
-    // Status/Action History in sync so the same button can be clicked again right away.
+    // One button, one click (changed 2026-12-01 from "clicked repeatedly, one combination per
+    // click"): the server now queues every not-yet-attempted Entry-Number-Range x Title-Sequence
+    // combination in this record's group at once, so a single click always redirects to the
+    // Manual Validation list (combinations still aren't displayed individually on this page - see
+    // them on Migration Monitoring instead). A plain page reload (no redirect) only happens on the
+    // rare near-simultaneous duplicate-click race.
     var readyForMigrationBtn = document.getElementById('mvReadyForMigrationBtn');
     if (readyForMigrationBtn) {
       var rfmModalEl = document.getElementById('confirmDialog');

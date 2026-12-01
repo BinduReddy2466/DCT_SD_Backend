@@ -203,34 +203,36 @@ public class ManualValidationController : Controller
     // Replaces the old "Migrate" action - flags every sibling's Status as Ready for Migration,
     // records it in Action History, and ensures every Entry-Number-Range x Title-Sequence
     // combination's MigrationRecords row exists so it shows on Migration Monitoring. One button,
-    // clicked repeatedly: each click advances exactly one not-yet-attempted combination (client
-    // requirement, 2026-11-27 - combinations are never displayed individually on this page; see
-    // them on Migration Monitoring instead). That one combination's migration then starts
-    // automatically, in the background, immediately after this response is sent - no separate
-    // button anywhere else to start it (Migration Monitoring is view-only). The background work
-    // item resolves IMigrationService from its own DI scope (never injected into this controller
-    // directly), same convention as UsersController's email-enqueue methods.
+    // one click: every not-yet-attempted combination in the group is queued and migrated in the
+    // background, one after another (changed 2026-12-01 from "each click advances exactly one
+    // combination" - see ManualValidationService.MarkReadyForMigrationAsync and
+    // MigrationService.ProcessEntryNumbersSequentiallyAsync, which already processed a list
+    // sequentially one id at a time; only the caller here used to ever pass it a single id).
+    // Combinations are still never displayed individually on this page - see them on Migration
+    // Monitoring instead. The background work item resolves IMigrationService from its own DI
+    // scope (never injected into this controller directly), same convention as UsersController's
+    // email-enqueue methods.
     //
     // No "all done" message (client requirement, 2026-11-28: "I did not request these
     // notifications") - redirect is the only signal; see the JS, which navigates to the Manual
     // Validation list whenever redirect is true instead of reloading this page. Likewise, no
     // "queued for migration" message either (client requirement, 2026-11-28: not in the acceptance
-    // criteria) - the page just reloads silently so the button is ready for the next combination.
+    // criteria) - the page just redirects silently once every combination in the group has been
+    // queued, which is now always the outcome of a single click (no more "next" click to wait for).
     [HttpPost]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ReadyForMigration(int id, CancellationToken cancellationToken)
     {
         try
         {
-            var (nextEligibleId, isLastCombination) = await _manualValidationService.MarkReadyForMigrationAsync(id, cancellationToken);
-            if (nextEligibleId is null)
+            var recordIds = await _manualValidationService.MarkReadyForMigrationAsync(id, cancellationToken);
+            if (recordIds.Count == 0)
             {
                 // Nothing left at all (every combination already attempted) - redirect silently,
-                // same destination as the "just queued the last one" case below.
+                // same destination as the "just queued everything" case below.
                 return Json(new { success = true, redirect = true });
             }
 
-            var recordIds = new[] { nextEligibleId.Value };
             _backgroundTaskQueue.Enqueue(async (services, ct) =>
             {
                 var migrationService = services.GetRequiredService<IMigrationService>();
@@ -241,11 +243,11 @@ public class ManualValidationController : Controller
                 }
                 catch (Exception ex)
                 {
-                    logger.LogError(ex, "Background migration processing failed for MigrationRecord id {Id}.", nextEligibleId.Value);
+                    logger.LogError(ex, "Background migration processing failed for MigrationRecord ids {Ids}.", string.Join(',', recordIds));
                 }
             });
 
-            return Json(new { success = true, redirect = isLastCombination });
+            return Json(new { success = true, redirect = true });
         }
         catch (ConflictException)
         {

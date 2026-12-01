@@ -17,7 +17,13 @@ public class MigrationDocumentConfiguration : IEntityTypeConfiguration<Migration
         builder.Property(d => d.Status).HasConversion<int>().IsRequired();
         builder.Property(d => d.ExistingFileName).HasMaxLength(260);
         builder.Property(d => d.PerformedByUsername).HasMaxLength(256);
-        builder.Property(d => d.DestinationPath).HasMaxLength(500);
+        // No max length (NVARCHAR(MAX)) - for an "Inserted" result this is a real, short
+        // PHILARIS-RD path, but for a "Duplicate SD" result the SD Auto Conversion API's
+        // DestinationPath field instead carries the Base64-encoded bytes of the existing target
+        // image (see migration-details.js's duplicateTargetImageUrl, which decodes it for the
+        // comparison viewer) - a real image can be hundreds of KB of Base64 text, which a bounded
+        // length would silently truncate (SQL error 2628) and fail the whole migration save.
+        builder.Property(d => d.DestinationPath);
         builder.Property(d => d.SourceImagePath).HasMaxLength(500);
         builder.Property(d => d.ReasonForFailing).HasMaxLength(500);
         builder.Property(d => d.TargetSystemValidation).HasMaxLength(100);

@@ -1113,18 +1113,15 @@ public class ManualValidationService : IManualValidationService
     // document set, never a different instance's) - this does NOT merge or delete any underlying
     // ManualValidationRequests row, and does NOT change how MigrationService processes/submits
     // each resulting MigrationRecord afterward (that stays entirely per-record, unchanged).
-    // Returns the id of the single next not-yet-attempted Entry-Number-Range x Title-Sequence
-    // combination to initiate (null if every combination for this group has already been created
-    // and attempted - Migrated/Migrating/Failed-RetryPending, the last of which is only retried
-    // through Migration Monitoring's Reprocess action, never by clicking this again), plus whether
-    // it's the LAST one remaining (client requirement, 2026-11-28 - the caller redirects to the
-    // Manual Validation list once the last combination has been queued, instead of staying on this
-    // page). Client requirement, 2026-11-27: one button, clicked repeatedly, each click advances
-    // exactly one combination - "the combinations should not be displayed separately on the Manual
-    // Validation page." Combination creation itself stays idempotent/incremental (safe to call on
-    // every click) so this single method serves both the very first click (nothing exists yet) and
-    // every later one (some/all combinations already exist).
-    public async Task<(int? NextEligibleId, bool IsLastCombination)> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default)
+    // Returns every not-yet-attempted Entry-Number-Range x Title-Sequence combination id across the
+    // whole group (empty if every combination for this group has already been created and attempted
+    // - Migrated/Migrating/Failed-RetryPending, the last of which is only retried through Migration
+    // Monitoring's Reprocess action, never by clicking this again) - changed 2026-12-01 so the
+    // caller can queue the whole group's remaining combinations in one click instead of one click
+    // per combination. Combination creation itself stays idempotent/incremental (safe to call
+    // again) so this single method serves both the very first call (nothing exists yet) and every
+    // later one (some/all combinations already exist, e.g. a retry after a partial failure).
+    public async Task<IReadOnlyList<int>> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default)
     {
         var record = await GetActiveRecordAsync(id, cancellationToken);
         EnsureNotLockedByAnotherUser(record);
@@ -1294,20 +1291,17 @@ public class ManualValidationService : IManualValidationService
             throw new ConflictException("This Entry Record has already been marked Ready for Migration.");
         }
 
-        // Pick the next not-yet-attempted combination across the WHOLE group (pre-existing rows
-        // included, not just ones created just now) - deterministic by Id, i.e. creation order.
-        // This is what actually advances on each click; the creation above only ensures every
-        // combination exists at all. IsLastCombination tells the caller whether this is the only
-        // one left (client requirement, 2026-11-28: redirect to the Manual Validation list once
-        // the last combination has been queued, instead of staying on this page and only finding
-        // out "nothing left" on a separate, subsequent click).
+        // Every not-yet-attempted combination across the WHOLE group (pre-existing rows included,
+        // not just ones created just now) - deterministic by Id, i.e. creation order. The creation
+        // above only ensures every combination exists at all; this is the full set the caller now
+        // queues for background processing in one go.
         var stillEligibleIds = await _context.MigrationRecords
             .Where(m => requestNumbers.Contains(m.RequestNumber) && m.ProcessingStatus == null)
             .OrderBy(m => m.Id)
             .Select(m => m.Id)
             .ToListAsync(cancellationToken);
 
-        return (stillEligibleIds.Count > 0 ? stillEligibleIds[0] : null, stillEligibleIds.Count == 1);
+        return stillEligibleIds;
     }
 
     // Matching is staged per the acceptance criteria:

@@ -239,10 +239,16 @@ public class MigrationService : IMigrationService
         // schedule; consolidating their documents into one shared view would risk misrepresenting
         // one sibling's own migration outcome as another's ("Preserve individual migration
         // statuses... do not incorrectly merge independent migration status records").
+        // Only siblings actually attempted so far (Migrating/Migrated/Failed Migration) belong
+        // here - one still sitting at "Ready for Migration" hasn't been sent yet and has no real
+        // response to show, so listing it alongside an already-migrated sibling falsely implies
+        // it was part of that outcome (client bug report, 2026-12-01: a combination not yet sent
+        // was shown next to one that had already migrated, under the same Entry Record).
         var titleRecords = (await _context.MigrationRecords.AsNoTracking()
             .Where(m => m.RdCode == record.RdCode && m.RangeEntryNumber == record.RangeEntryNumber)
             .OrderBy(m => m.Id)
             .ToListAsync(cancellationToken))
+            .Where(m => ConsolidatedMigrationStatus(m) != "Ready for Migration")
             .OrderBy(m => decimal.TryParse(m.TitleSequence, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var seq) ? seq : decimal.MaxValue)
             .ThenBy(m => m.TitleSequence)
             .ToList();
