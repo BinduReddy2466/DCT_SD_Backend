@@ -1,4 +1,6 @@
+using DCT_SD.Helpers;
 using DCT_SD.Models.Entities;
+using DCT_SD.Models.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
@@ -25,10 +27,20 @@ public class OcrExtractionRecordConfiguration : IEntityTypeConfiguration<OcrExtr
         builder.Property(r => r.TitleSequence).HasMaxLength(50);
         builder.Property(r => r.ExtractionStatus).HasConversion<int>().IsRequired();
 
+        // Stored as its display text (e.g. "Retry Pending" with a space), same convention as
+        // MigrationRecord.ProcessingStatus, which uses this identical enum.
+        builder.Property(r => r.AutoMigrationStatus)
+            .HasConversion(
+                v => v == null ? null : StatusDisplay.MigrationProcessingStatusToDisplay(v.Value.ToString()),
+                v => v == null ? null : Enum.Parse<MigrationProcessingStatus>(StatusDisplay.MigrationProcessingStatusToApi(v) ?? v))
+            .HasMaxLength(20);
+        builder.Property(r => r.AutoMigrationLastFailureReason).HasMaxLength(500);
+
         builder.HasIndex(r => r.RequestNumber).IsUnique();
         builder.HasIndex(r => r.ExtractionDateTime);
         builder.HasIndex(r => r.ExtractionStatus);
         builder.HasIndex(r => r.FolderPath);
+        builder.HasIndex(r => r.AutoMigrationStatus);
 
         builder.HasOne(r => r.FetchRun)
             .WithMany(f => f.OcrExtractionRecords)

@@ -72,6 +72,17 @@ public class MigrationRecordConfiguration : IEntityTypeConfiguration<MigrationRe
         builder.HasIndex(r => new { r.RequestNumber, r.RangeEntryNumber, r.TitleSequence })
             .IsUnique()
             .HasDatabaseName("UK_MigrationRecords_01");
+        // Added 2026-12-01 (automated migration of successfully extracted OCR records): the SAME
+        // real-world combination can now legitimately be attempted via two different origins -
+        // Manual Validation (RequestNumber from a ManualValidationRequest) and automated OCR
+        // migration (RequestNumber from an OcrExtractionRecord) - which never share a
+        // RequestNumber even for the identical Entry/Title, so UK_MigrationRecords_01 alone
+        // cannot stop a cross-origin duplicate. This index (no RequestNumber) is the actual
+        // database-level guarantee that the same (RdCode, RangeEntryNumber, TitleSequence) is
+        // never migrated twice, regardless of which path created it.
+        builder.HasIndex(r => new { r.RdCode, r.RangeEntryNumber, r.TitleSequence })
+            .IsUnique()
+            .HasDatabaseName("UK_MigrationRecords_02");
         builder.HasIndex(r => r.MigrationDate);
         builder.HasIndex(r => r.MigrationStatus);
         builder.HasIndex(r => r.OcrExtractionRecordId);

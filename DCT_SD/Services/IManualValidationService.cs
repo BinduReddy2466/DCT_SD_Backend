@@ -1,5 +1,6 @@
 using DCT_SD.Models;
 using DCT_SD.Models.Dtos.ManualValidation;
+using DCT_SD.Models.Entities;
 
 namespace DCT_SD.Services;
 
@@ -55,4 +56,16 @@ public interface IManualValidationService
     /// its own processing instance, persists right away, and returns the freshly recomputed
     /// Documents list. Never deferred to SaveAsync's own Save button.
     Task<ManualValidationDocumentDto[]> SetDocumentDuplicateFlagAsync(int id, int documentId, bool isDuplicate, CancellationToken cancellationToken = default);
+
+    // Added 2026-12-01 (automated migration of successfully extracted OCR records) - the direct
+    // OcrExtractionRecord equivalent of MarkReadyForMigrationAsync above, called only by
+    // OcrAutoMigrationHostedService, never from a controller/human action. No sibling-group
+    // concept here (unlike Manual Validation, each OcrExtractionRecord is claimed and processed
+    // independently by the hosted service) - creates one MigrationRecord per missing split Entry
+    // Number Range value for THIS record's own RequestNumber, MigrationType = AutomatedOcr,
+    // reusing the exact same document-parsing/combination-math helpers as the Manual Validation
+    // path. Throws BusinessValidationException (permanent, non-retryable per caller) if mandatory
+    // fields are missing, ConflictException on a genuine duplicate-creation race. Returns the
+    // newly created MigrationRecord ids (empty if every combination already existed).
+    Task<IReadOnlyList<int>> CreateMigrationRecordsForOcrExtractionAsync(OcrExtractionRecord ocrRecord, CancellationToken cancellationToken = default);
 }

@@ -1141,6 +1141,26 @@ public class ManualValidationService : IManualValidationService
             }
         }
 
+        // Added 2026-12-01 (automated migration of successfully extracted OCR records): if
+        // OcrAutoMigrationHostedService has already claimed (Processing) or finished
+        // (Completed) any sibling's originating OcrExtractionRecord, refuse the whole click -
+        // the same real-world combination must never be migrated through both paths at once.
+        // Deliberately excludes a permanently Failed automated attempt (bad/incomplete source
+        // data) - that's not retried automatically, so a human correcting and migrating it here
+        // afterward is the intended recovery path for that case.
+        var ocrExtractionRecordIds = group.Select(g => g.OcrExtractionRecordId).Where(id => id.HasValue).Select(id => id!.Value).Distinct().ToList();
+        if (ocrExtractionRecordIds.Count > 0)
+        {
+            var alreadyAutoMigrating = await _context.OcrExtractionRecords.AsNoTracking()
+                .AnyAsync(o => ocrExtractionRecordIds.Contains(o.Id)
+                    && (o.AutoMigrationStatus == MigrationProcessingStatus.Processing || o.AutoMigrationStatus == MigrationProcessingStatus.Completed),
+                    cancellationToken);
+            if (alreadyAutoMigrating)
+            {
+                throw new BusinessValidationException("This record is already being migrated automatically and cannot be processed through Manual Validation.");
+            }
+        }
+
         // Per-COMBINATION existing check (RequestNumber + the specific split Range Entry Number
         // value), not per-sibling (client requirement, 2026-11-27 - fixes a pre-existing bug: a
         // sibling can legitimately have SOME of its split Entry Number Range values already
@@ -1268,13 +1288,15 @@ public class ManualValidationService : IManualValidationService
                 foreach (var item in documentItems)
                 {
                     var documentName = item.DocumentId ?? item.DocumentTypeCode ?? string.Empty;
+                    var resolvedCodeLookupId = documentTypeLookup.TryGetValue(documentName, out var codeLookupId) ? codeLookupId : (int?)null;
                     migrationRecord.Documents.Add(new MigrationDocument
                     {
                         DocumentName = documentName,
                         FileName = item.RenamedFileName,
                         SourceImagePath = item.ImagePath,
-                        CodeLookupId = documentTypeLookup.TryGetValue(documentName, out var codeLookupId) ? codeLookupId : null,
+                        CodeLookupId = resolvedCodeLookupId,
                         Status = MigrationDocumentStatus.Pending,
+                        WasOriginallyOthers = resolvedCodeLookupId is null,
                     });
                 }
 
@@ -1307,6 +1329,109 @@ public class ManualValidationService : IManualValidationService
             .ToListAsync(cancellationToken);
 
         return stillEligibleIds;
+    }
+
+    // Added 2026-12-01 (automated migration of successfully extracted OCR records) - see
+    // IManualValidationService's own comment. Deliberately reuses ParseDocumentItems,
+    // EntryNumberCsvParser.Split, and the same CodeLookups-based document-type resolution as
+    // MarkReadyForMigrationAsync above, instead of duplicating that logic, while leaving that
+    // method's own Manual-Validation-specific behavior (sibling grouping, Status flips, Action
+    // History) completely untouched - this is a parallel, independent path, not a refactor of it.
+    public async Task<IReadOnlyList<int>> CreateMigrationRecordsForOcrExtractionAsync(OcrExtractionRecord ocrRecord, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(ocrRecord.RdCode)
+            || string.IsNullOrWhiteSpace(ocrRecord.RdName)
+            || string.IsNullOrWhiteSpace(ocrRecord.EntryNumberRange)
+            || string.IsNullOrWhiteSpace(ocrRecord.TitleNumber)
+            || ocrRecord.TitleType is null
+            || string.IsNullOrWhiteSpace(ocrRecord.TitleSequence))
+        {
+            throw new BusinessValidationException("This OCR Extraction Record is missing mandatory fields required for migration.");
+        }
+
+        // Scoped to this record's own RequestNumber only (no sibling group here - each
+        // OcrExtractionRecord is claimed and processed independently by
+        // OcrAutoMigrationHostedService) - same idempotent "only create what's missing" shape as
+        // MarkReadyForMigrationAsync, so a retry after a partial failure is always safe to call
+        // again.
+        var existingCombinations = (await _context.MigrationRecords
+            .Where(m => m.RequestNumber == ocrRecord.RequestNumber)
+            .Select(m => m.RangeEntryNumber)
+            .ToListAsync(cancellationToken))
+            .Select(v => v ?? string.Empty)
+            .ToHashSet();
+
+        var missingRangeValues = EntryNumberCsvParser.Split(ocrRecord.EntryNumberRange)
+            .Where(v => !existingCombinations.Contains(v ?? string.Empty))
+            .ToList();
+
+        if (missingRangeValues.Count == 0)
+        {
+            return Array.Empty<int>();
+        }
+
+        var documentTypeLookup = await _context.CodeLookups.AsNoTracking()
+            .Where(c => c.LookupType == CodeLookupTypes.DocumentType)
+            .ToDictionaryAsync(c => c.Code, c => c.Id, cancellationToken);
+
+        var documentItems = ParseDocumentItems(ocrRecord.DocumentsJson).Where(d => d.Duplicate != 1).ToList();
+
+        var created = new List<MigrationRecord>();
+        foreach (var rangeValue in missingRangeValues)
+        {
+            var migrationRecord = new MigrationRecord
+            {
+                RequestNumber = ocrRecord.RequestNumber,
+                OcrExtractionRecordId = ocrRecord.Id,
+                MigrationDate = DateTime.UtcNow,
+                RdCode = ocrRecord.RdCode!,
+                RdName = ocrRecord.RdName!,
+                EntryNumbersCsv = ocrRecord.EntryNumbersCsv,
+                Title = ocrRecord.TitleNumber,
+                TitleType = ocrRecord.TitleType,
+                Plan = ocrRecord.Plan,
+                Block = ocrRecord.Block,
+                Lot = ocrRecord.Lot,
+                TitleSequence = ocrRecord.TitleSequence,
+                MigrationStatus = Models.Enums.MigrationStatus.ReadyForMigration,
+                MigrationType = Models.Enums.MigrationType.AutomatedOcr,
+                DocumentJson = ocrRecord.DocumentsJson,
+                RangeEntryNumber = rangeValue,
+                EntryNumberRangeCsv = ocrRecord.EntryNumberRange,
+            };
+
+            foreach (var item in documentItems)
+            {
+                var documentName = item.DocumentId ?? item.DocumentTypeCode ?? string.Empty;
+                var resolvedCodeLookupId = documentTypeLookup.TryGetValue(documentName, out var codeLookupId) ? codeLookupId : (int?)null;
+                migrationRecord.Documents.Add(new MigrationDocument
+                {
+                    DocumentName = documentName,
+                    FileName = item.RenamedFileName,
+                    SourceImagePath = item.ImagePath,
+                    CodeLookupId = resolvedCodeLookupId,
+                    WasOriginallyOthers = resolvedCodeLookupId is null,
+                    Status = MigrationDocumentStatus.Pending,
+                });
+            }
+
+            _context.MigrationRecords.Add(migrationRecord);
+            created.Add(migrationRecord);
+        }
+
+        try
+        {
+            await _context.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // UK_MigrationRecords_01/_02 caught a concurrent duplicate - defense-in-depth backstop
+            // for a genuine race (e.g. two overlapping poll ticks, or a near-simultaneous Manual
+            // Validation click for the same real-world combination).
+            throw new ConflictException("Migration records for this OCR Extraction Record already exist.");
+        }
+
+        return created.Select(m => m.Id).ToList();
     }
 
     // Matching is staged per the acceptance criteria:

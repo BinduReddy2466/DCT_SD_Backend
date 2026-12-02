@@ -44,6 +44,7 @@ public static class StatusDisplay
     {
         ["SystemMigration"] = "System Migration",
         ["ManualValidation"] = "Manual Validation",
+        ["AutomatedOcr"] = "System",
     };
 
     private static readonly Dictionary<string, string> MigrationProcessingStatusMap = new()

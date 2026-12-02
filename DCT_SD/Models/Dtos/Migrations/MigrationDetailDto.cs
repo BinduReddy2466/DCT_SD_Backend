@@ -55,6 +55,16 @@ public class MigrationDetailDto
     // CanMarkReadyForMigration in practice.
     public bool CanTriggerReadyForMigration { get; set; }
 
+    // Added 2026-12-01 - shows the unified "Ready for Migration" button for MigrationType =
+    // AutomatedOcr ("System") records specifically, whenever this record isn't already fully
+    // "Migrated". A visibility condition only - the button itself stays client-side disabled
+    // until RD Code resolves and every document has a real Document Type, same
+    // targetRdNotIdentified || hasPendingDocumentType check the legacy rd-fix button already
+    // uses - see MigrationService.GetByIdAsync's canReadyForMigrationSystem computation.
+    // Independent of CanMarkReadyForMigration/CanTriggerReadyForMigration above, which stay
+    // scoped to the legacy SystemMigration origin only.
+    public bool CanReadyForMigrationSystem { get; set; }
+
     public IReadOnlyList<MigrationDocumentDto> Documents { get; set; } = Array.Empty<MigrationDocumentDto>();
     public IReadOnlyList<MigrationTitleRecordDto> TitleRecords { get; set; } = Array.Empty<MigrationTitleRecordDto>();
     public IReadOnlyList<MigrationActionHistoryDto> ActionHistory { get; set; } = Array.Empty<MigrationActionHistoryDto>();

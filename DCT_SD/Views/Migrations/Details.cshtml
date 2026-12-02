@@ -60,6 +60,10 @@
         {
             <button type="button" class="btn btn-gold" id="migrationReadyForMigrationBtn" data-rfm-mode="trigger">Ready for Migration</button>
         }
+        else if (Model.CanReadyForMigrationSystem)
+        {
+            <button type="button" class="btn btn-gold" id="migrationReadyForMigrationBtn" data-rfm-mode="trigger" data-target-rd-not-identified="@Model.IsTargetRdNotIdentified.ToString().ToLowerInvariant()">Ready for Migration</button>
+        }
         @if (canReprocess)
         {
             <button type="button" class="btn btn-navy" id="reprocessBtn">Reprocess</button>

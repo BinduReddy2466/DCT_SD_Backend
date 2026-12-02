@@ -30,6 +30,22 @@ public class OcrExtractionRecord
     public DateTime ExtractionDateTime { get; set; }
     public string? DocumentsJson { get; set; }
 
+    // Added 2026-12-01 (automated migration of successfully extracted OCR records, see
+    // OcrAutoMigrationHostedService) - the claim/attempt/retry tracking for the direct
+    // OcrExtractionRecords -> MigrationRecords pipeline, reusing MigrationProcessingStatus (the
+    // same enum MigrationRecord.ProcessingStatus already uses) rather than a new one. Null =
+    // never attempted (eligible once ExtractionStatus = FullyExtracted and no
+    // ManualValidationRequest references this row - see OcrAutoMigrationHostedService's claim
+    // query). Deliberately separate from ExtractionStatus, which is a different, unrelated
+    // concept (OCR extraction completeness, not migration progress) and must never be
+    // repurposed or overwritten by this feature.
+    public MigrationProcessingStatus? AutoMigrationStatus { get; set; }
+    public int AutoMigrationAttemptCount { get; set; }
+    public DateTime? AutoMigrationStartedAt { get; set; }
+    public DateTime? AutoMigrationCompletedAt { get; set; }
+    public DateTime? AutoMigrationLastAttemptAt { get; set; }
+    public string? AutoMigrationLastFailureReason { get; set; }
+
     public FetchRun? FetchRun { get; set; }
     public ICollection<ManualValidationRequest> ManualValidationRequests { get; set; } = new List<ManualValidationRequest>();
     public ICollection<MigrationRecord> MigrationRecords { get; set; } = new List<MigrationRecord>();

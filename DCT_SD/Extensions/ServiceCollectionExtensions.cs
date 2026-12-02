@@ -48,6 +48,12 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IBackgroundTaskQueue, BackgroundTaskQueue>();
         services.AddHostedService<QueuedTaskHostedService>();
 
+        // Automated migration of successfully extracted OCR records (OcrAutoMigration:* config) -
+        // runs continuously, independent of any user/page, reusing
+        // IManualValidationService.CreateMigrationRecordsForOcrExtractionAsync and
+        // IMigrationService.ProcessEntryNumbersSequentiallyAsync (both registered above).
+        services.AddHostedService<OcrAutoMigrationHostedService>();
+
         // The one external HTTP dependency in this app - a separate RD/fetch service, reachable
         // only over Paradigm WiFi/VPN. Base URL is config (RdFetchApi:BaseUrl), never hardcoded.
         // Username/Password authenticate every request via HTTP Basic Auth and, like the JWT

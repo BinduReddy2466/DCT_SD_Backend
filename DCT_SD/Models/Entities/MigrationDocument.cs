@@ -38,6 +38,16 @@ public class MigrationDocument
     // submitted (still "Others").
     public string? TargetSystemValidation { get; set; }
 
+    // Added 2026-12-01 - set once, at creation, to CodeLookupId is null (i.e. this document
+    // started out classified "Others") and never reset afterward, even once a correction
+    // resolves CodeLookupId to a real type - mirrors Manual Validation's own
+    // DocumentsJson-level "DocumentTypeCode == OTHERS" permanent marker, but persisted here
+    // since MigrationDocument has no equivalent JSON blob. Lets MigrationService.GetByIdAsync's
+    // CanChangeDocumentType keep a corrected-from-Others document editable/reprocessable until
+    // it actually migrates successfully, instead of losing that ability the instant CodeLookupId
+    // is set (see MapToDetail's own CanChangeDocumentType comment for the exact rule).
+    public bool WasOriginallyOthers { get; set; }
+
     public MigrationRecord MigrationRecord { get; set; } = null!;
     public CodeLookup? CodeLookup { get; set; }
 }

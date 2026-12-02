@@ -115,14 +115,11 @@
     function updateReadyForMigrationButtonState() {
       var btn = document.getElementById('migrationReadyForMigrationBtn');
       if (!btn) return;
-      // "trigger" mode (new Ready for Migration gate: SD Status = Migrated with N/A, Migration
-      // Status != Migrated) has no pending-correction concept - the record's documents are already
-      // all resolved by definition, so the button is simply enabled whenever it's shown at all.
-      if (btn.getAttribute('data-rfm-mode') === 'trigger') {
-        btn.disabled = false;
-        btn.title = '';
-        return;
-      }
+      // Changed 2026-12-01: "trigger" mode now also covers the new System (AutomatedOcr) Ready
+      // for Migration button, which DOES have a real pending-correction concept (Others documents
+      // still needing a Document Type) - so it now uses the exact same
+      // targetRdNotIdentified || hasPendingDocumentType check the rd-fix mode already used,
+      // instead of always being enabled the moment it's shown.
       var hasPendingDocumentType = documents.some(function (d) { return d.canChangeDocumentType; });
       btn.disabled = targetRdNotIdentified || hasPendingDocumentType;
       btn.title = btn.disabled

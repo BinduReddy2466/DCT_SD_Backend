@@ -295,6 +295,18 @@ public class MigrationService : IMigrationService
             && record.SdStatus == SupportingDocumentStatus.MigratedWithNA
             && ConsolidatedMigrationStatus(record) != "Migrated";
 
+        // Shows the unified "Ready for Migration" button for AutomatedOcr ("System") records
+        // specifically (added 2026-12-01) - deliberately separate from canMarkReadyForMigration/
+        // canTriggerReadyForMigration above (both stay exactly as they were, for legacy
+        // SystemMigration rows only). This is a VISIBILITY condition only - just "not already
+        // fully Migrated" - the button itself stays disabled client-side (same
+        // targetRdNotIdentified || hasPendingDocumentType check the legacy rd-fix button already
+        // uses) until RD Code resolves and no document is still unclassified ("Others"), so the
+        // user always sees the button and what's still blocking it, rather than it appearing out
+        // of nowhere only once everything's already done.
+        var canReadyForMigrationSystem = record.MigrationType == MigrationType.AutomatedOcr
+            && ConsolidatedMigrationStatus(record) != "Migrated";
+
         // Action History (spec section 10): merges the existing trigger-based MigrationRecords_Log
         // audit trail (`history` above - system-level processing transitions) with user-initiated
         // actions (Save / Insert as New Image / Confirm Duplicate / Ready for Migration), written
@@ -306,7 +318,7 @@ public class MigrationService : IMigrationService
             .OrderByDescending(h => h.CreatedAt)
             .ToListAsync(cancellationToken);
 
-        return MapToDetail(record, titleRecords, history, isTargetRdNotIdentified, canMarkReadyForMigration, canTriggerReadyForMigration, userActions);
+        return MapToDetail(record, titleRecords, history, isTargetRdNotIdentified, canMarkReadyForMigration, canTriggerReadyForMigration, canReadyForMigrationSystem, userActions);
     }
 
     // Streams a supporting document's image straight from disk, using SourceImagePath - the
@@ -1322,6 +1334,18 @@ public class MigrationService : IMigrationService
             // (re)submission would still send the stale "OTHERS" value to the external API even
             // after a successful correction.
             document.DocumentName = newType.Code;
+
+            // Added 2026-12-01 - fixes a pre-existing bug: this correction never used to touch
+            // Status, so a document left at NotApplicable (the API's "N/A" response for an
+            // Others document) stayed NotApplicable forever even after being given a real type -
+            // ProcessMigrationAsync's own documentsToSubmit filter only ever includes Pending/
+            // Failed, so it was silently never resubmitted. Resetting to Pending here (unless it
+            // already migrated successfully, which a correction can't even reach per the
+            // CodeLookupId-is-null guard above) makes that same existing filter correctly pick it
+            // up on the very next trigger/Reprocess, with no new submission logic required.
+            document.Status = MigrationDocumentStatus.Pending;
+            document.ReasonForFailing = null;
+            document.TargetSystemValidation = null;
             changeDescriptions.Add($"Supporting Document '{originalFileName}' - Document Type: Previous = 'Others', Current = '{newType.Name}'");
         }
     }
@@ -1393,6 +1417,7 @@ public class MigrationService : IMigrationService
         bool isTargetRdNotIdentified,
         bool canMarkReadyForMigration,
         bool canTriggerReadyForMigration,
+        bool canReadyForMigrationSystem,
         IReadOnlyList<RecordHistory> userActions) => new()
     {
         Id = r.Id,
@@ -1426,6 +1451,7 @@ public class MigrationService : IMigrationService
         IsTargetRdNotIdentified = isTargetRdNotIdentified,
         CanMarkReadyForMigration = canMarkReadyForMigration,
         CanTriggerReadyForMigration = canTriggerReadyForMigration,
+        CanReadyForMigrationSystem = canReadyForMigrationSystem,
         // Document Type ascending, then Image File Name ascending - the Supporting Document
         // Images table and the viewer's Previous/Next navigation share this exact same order
         // (the JS simply walks the array this DTO list is rendered from), so they can never
@@ -1453,9 +1479,16 @@ public class MigrationService : IMigrationService
                 // Entry/Title level displays instead (see those two mappings).
                 TargetSystemValidation = d.TargetSystemValidation,
                 ReasonForFailing = d.ReasonForFailing,
-                // Unresolved (CodeLookupId null) means this document's type is still "Others" -
-                // see MigrationService.ApplyRealDocumentCorrections.
-                CanChangeDocumentType = d.CodeLookupId is null,
+                // Editable while still unresolved (CodeLookupId null - "Others") - see
+                // MigrationService.ApplyRealDocumentCorrectionsAsync - OR, changed 2026-12-01,
+                // while it WAS originally Others and hasn't actually migrated successfully yet:
+                // a correction that's still Pending/Failed/NotApplicable can still be fixed again
+                // (and is what Reprocess resubmits); only a genuine success locks it permanently.
+                CanChangeDocumentType = d.CodeLookupId is null
+                    || (d.WasOriginallyOthers && d.Status is not (MigrationDocumentStatus.Migrated
+                        or MigrationDocumentStatus.DuplicateSd
+                        or MigrationDocumentStatus.InsertedAsNew
+                        or MigrationDocumentStatus.ConfirmedDuplicate)),
             })
             .ToArray(),
         TitleRecords = titleRecords.Select(t => new MigrationTitleRecordDto
