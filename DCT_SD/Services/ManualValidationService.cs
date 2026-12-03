@@ -1770,6 +1770,16 @@ public class ManualValidationService : IManualValidationService
         // consumed by MarkReadyForMigrationAsync to exclude flagged documents from every migration
         // combination's MigrationDocuments, while leaving them in this JSON and in
         // MigrationRecord.DocumentJson's own verbatim copy untouched.
+        //
+        // [JsonConverter] (2026-12-04): confirmed in real production data (ManualValidationRequests
+        // .Id 13) that a record whose DocumentsJson predates the 2026-11-30 int-typed version can
+        // still carry the OLD "yes"/"no" string here - this app never writes DocumentsJson itself
+        // (every ManualValidationRequest row is created by an external process), so there is no
+        // guarantee every record was ever normalized to the current int shape. A plain int? crashed
+        // ParseDocumentItems (and therefore the whole Details page) the instant it hit one of these
+        // - FlexibleDuplicateFlagConverter accepts the legacy string (or a bare bool, just in case)
+        // alongside the current int, instead of throwing.
+        [JsonConverter(typeof(FlexibleDuplicateFlagConverter))]
         public int? Duplicate { get; set; }
 
         // Every DocumentsJson property not modeled above (e.g. titleNumber, plan, block, lot, and
@@ -1781,5 +1791,61 @@ public class ManualValidationService : IManualValidationService
         // directly.
         [JsonExtensionData]
         public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+    }
+
+    // Reads Duplicate as whatever shape the external producer actually sent (current int 0/1,
+    // legacy "yes"/"no" string, or a bare JSON bool) instead of crashing on anything but a clean
+    // int - see DocumentJsonItem.Duplicate's own comment for the real-world example that forced
+    // this. Always WRITES back as a plain int, so re-serializing a corrected item (Save,
+    // SetDocumentDuplicateFlagAsync, etc.) normalizes a legacy string to the current shape going
+    // forward instead of preserving it.
+    private sealed class FlexibleDuplicateFlagConverter : JsonConverter<int?>
+    {
+        public override int? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            switch (reader.TokenType)
+            {
+                case JsonTokenType.Null:
+                    return null;
+                case JsonTokenType.Number:
+                    return reader.TryGetInt32(out var number) ? number : null;
+                case JsonTokenType.True:
+                    return 1;
+                case JsonTokenType.False:
+                    return 0;
+                case JsonTokenType.String:
+                    var text = reader.GetString();
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        return null;
+                    }
+
+                    if (int.TryParse(text, out var parsed))
+                    {
+                        return parsed;
+                    }
+
+                    return text.Trim().ToLowerInvariant() switch
+                    {
+                        "yes" or "y" or "true" => 1,
+                        "no" or "n" or "false" => 0,
+                        _ => null,
+                    };
+                default:
+                    return null;
+            }
+        }
+
+        public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
+        {
+            if (value.HasValue)
+            {
+                writer.WriteNumberValue(value.Value);
+            }
+            else
+            {
+                writer.WriteNullValue();
+            }
+        }
     }
 }

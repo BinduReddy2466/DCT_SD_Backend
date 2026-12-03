@@ -198,7 +198,7 @@
     }
 
     // --- Supporting Documents + Image Viewer ---
-    var card = document.querySelector('[data-compare-url-base]');
+    var card = document.querySelector('[data-document-image-url-base]');
     var dataEl = document.getElementById('migrationDocumentsData');
     var documents = JSON.parse((dataEl || {}).textContent || '[]');
     var documentTypes = JSON.parse((document.getElementById('migrationDocumentTypesData') || {}).textContent || '[]');
@@ -273,7 +273,6 @@
     }
 
     var DUPLICATE_FAMILY = ['DuplicateSd'];
-    var compareUrlBase = card.getAttribute('data-compare-url-base');
     var documentImageUrlBase = card.getAttribute('data-document-image-url-base');
     var duplicateTargetImageUrlBase = card.getAttribute('data-duplicate-target-image-url-base');
 
@@ -310,12 +309,11 @@
 
     function renderHeaderLeft(doc, isDuplicateFamily) {
       headerLeftEl.innerHTML = '';
+      // No separate "Compare" link for a Duplicate SD document - removed 2026-12-03, since the
+      // dual-pane view right below (migrationDualViewerWrap) already shows both the DCT-SD and
+      // PHILARIS-RD images side by side with their own labels, making a second, separate
+      // comparison page redundant.
       if (isDuplicateFamily) {
-        var compareLink = document.createElement('a');
-        compareLink.className = 'btn btn-outline-secondary btn-sm';
-        compareLink.textContent = 'Compare';
-        compareLink.href = compareUrlBase + (compareUrlBase.indexOf('?') === -1 ? '?' : '&') + 'documentId=' + doc.id;
-        headerLeftEl.appendChild(compareLink);
         return;
       }
       var staticBtn = document.createElement('button');

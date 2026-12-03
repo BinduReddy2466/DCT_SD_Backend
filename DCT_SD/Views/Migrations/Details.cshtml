@@ -66,7 +66,7 @@
         }
         @if (canReprocess)
         {
-            <button type="button" class="btn btn-navy" id="reprocessBtn">Reprocess</button>
+            <button type="button" class="btn btn-navy" id="reprocessBtn">Reprocess Migration</button>
         }
     </div>
 </div>
@@ -115,7 +115,7 @@
 
 <div class="row g-3">
     <div class="col-12 col-xl-6" id="migrationViewerCol">
-        <div class="card p-4 d-flex flex-column" style="height: 88vh;" data-compare-url-base="@Url.Action("Compare", new { id = Model.Id })" data-document-image-url-base="@Url.Action("DocumentImage", new { id = Model.Id })" data-duplicate-target-image-url-base="@Url.Action("DuplicateTargetImage", new { id = Model.Id })">
+        <div class="card p-4 d-flex flex-column" style="height: 88vh;" data-document-image-url-base="@Url.Action("DocumentImage", new { id = Model.Id })" data-duplicate-target-image-url-base="@Url.Action("DuplicateTargetImage", new { id = Model.Id })">
             @if (Model.Documents.Count == 0)
             {
                 <h6 class="text-muted text-uppercase small fw-semibold mb-3">Image Viewer</h6>
@@ -127,10 +127,9 @@
                      image + Insert-as-New/Confirm-Duplicate footer together need more room than the
                      card's fixed height allows, e.g. at shorter viewport heights. -->
                 <div class="flex-fill d-flex flex-column" style="min-height: 0; overflow-y: auto;">
-                <!-- Title + "DCT-SD Image"/"Compare" + "Image X of Y" combined into one row
-                     (mirrors Manual Validation's Image Viewer header: title left, context right)
-                     instead of 3 separate stacked rows, so less vertical chrome sits above the
-                     image itself. -->
+                <!-- Title + "DCT-SD Image" + "Image X of Y" combined into one row (mirrors Manual
+                     Validation's Image Viewer header: title left, context right) instead of 3
+                     separate stacked rows, so less vertical chrome sits above the image itself. -->
                 <div class="mb-2 d-flex flex-wrap align-items-center justify-content-between gap-2">
                     <h6 class="text-muted text-uppercase small fw-semibold mb-0">Image Viewer</h6>
                     <div class="d-flex flex-wrap align-items-center gap-2">

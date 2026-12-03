@@ -825,7 +825,25 @@ public class MigrationService : IMigrationService
         var renamed = !string.Equals(newPath, originalPath, StringComparison.OrdinalIgnoreCase);
         if (renamed)
         {
-            System.IO.File.Move(originalPath, newPath);
+            try
+            {
+                System.IO.File.Move(originalPath, newPath);
+            }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            {
+                // A rename on a network share can genuinely succeed on the file server even when
+                // the acknowledgment back to this call is lost or times out - .NET then reports a
+                // failure here even though the file is already sitting at newPath (confirmed
+                // 2026-12-04: visibly renamed in File Explorer despite this exact exception).
+                // Blindly treating that as a failure would leave this document's SourceImagePath
+                // pointing at originalPath, which no longer exists under that name - breaking the
+                // very next Exists check (on this or any other action) on this document. Checking
+                // whether the rename actually landed before giving up avoids that stuck state.
+                if (!System.IO.File.Exists(newPath))
+                {
+                    throw;
+                }
+            }
         }
 
         try
@@ -893,12 +911,20 @@ public class MigrationService : IMigrationService
         }
         catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
+            // A file-system error surfacing from inside the try block above (most commonly
+            // SdAutoConversionClient.CreateSdConversionAsync's own File.OpenRead on the renamed
+            // path, e.g. an unreachable network share) still needs to persist a Reason for
+            // Failing like every other failure branch in this method (spec: "Display the failure
+            // reason in the Reason for Failing column") - it was previously just rethrown raw,
+            // which left the column blank and the file renamed on disk.
+            document.ReasonForFailing = Truncate(ex.Message, 500);
             if (renamed && System.IO.File.Exists(newPath) && !System.IO.File.Exists(originalPath))
             {
                 System.IO.File.Move(newPath, originalPath);
             }
 
-            throw;
+            await _context.SaveChangesAsync(cancellationToken);
+            throw new BusinessValidationException("Unable to insert the image as a new image. Please review the failure reason.");
         }
 
         document.PerformedByUserId = _currentUserService.UserId;

@@ -14,8 +14,8 @@
     // a normal page, rather than zooming. Manual Validation's viewer opts into this instead.
     var enableWheelPan = container.dataset.enableWheelPan === 'true';
     // When set (Manual Validation only), the frame always fills the full space available to it
-    // (same as Migrations/Compare's plain full-width frame) and object-fit:contain letterboxes
-    // the image inside it - so pan math has to use the image's actual rendered (contain-fit)
+    // and object-fit:contain letterboxes the image inside it - so pan math has to use the
+    // image's actual rendered (contain-fit)
     // size, not its raw naturalWidth/Height, since the <img> element's own CSS box is the full
     // frame size, larger than the visible picture on whichever axis doesn't match the frame's
     // aspect ratio. Zoom still works purely as a CSS transform (scale), clipped by the frame and
@@ -30,10 +30,8 @@
     var frame = container.querySelector('[data-viewer-frame]');
     var img = container.querySelector('[data-viewer-image]');
     var filenameEl = container.querySelector('[data-viewer-filename]');
-    // Manual Validation only - Migrations/Compare still use a plain "100%" button
-    // (data-viewer-action="actualSize", untouched below) and have no element matching this
-    // selector, so zoomInput is null there and every block below guarded by `if (zoomInput)` is
-    // simply skipped - zero behavior change for those two pages.
+    // null on a page whose markup has no element matching this selector - every block below
+    // guarded by `if (zoomInput)` is simply skipped for those, zero behavior change.
     var zoomInput = container.querySelector('[data-viewer-zoom-input]');
 
     var state = { zoom: 1, rotation: 0, panX: 0, panY: 0, panMode: false };
@@ -81,7 +79,7 @@
     // Single point where the zoom percentage display is kept in sync - applyTransform already
     // runs after every state change that can affect zoom (buttons, wheel, drag, load, rotate,
     // fullscreen), so hooking it here is the one place needed rather than repeating this call at
-    // every individual call site. No-op (via the zoomInput null-check) on Migrations/Compare.
+    // every individual call site. No-op (via the zoomInput null-check) wherever it's absent.
     function updateZoomDisplay() {
       if (zoomInput) {
         zoomInput.value = Math.round(state.zoom * 100) + '%';

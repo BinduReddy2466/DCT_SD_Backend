@@ -199,33 +199,6 @@ public class MigrationsController : Controller
         return File(result.Bytes, contentType);
     }
 
-    [HttpGet]
-    public async Task<IActionResult> Compare(int id, int documentId, CancellationToken cancellationToken)
-    {
-        try
-        {
-            var detail = await _migrationService.GetByIdAsync(id, cancellationToken);
-            var document = detail.Documents.FirstOrDefault(d => d.Id == documentId);
-            if (document is null)
-            {
-                TempData["ToastMessage"] = "Unable to load this document for comparison.";
-                TempData["ToastVariant"] = "error";
-                return RedirectToAction("Details", new { id });
-            }
-
-            ViewData["Title"] = "Compare Supporting Document";
-            ViewData["ActiveMenu"] = MenuKeys.MigrationMonitoring;
-            ViewData["MigrationId"] = id;
-            return View(document);
-        }
-        catch (NotFoundException ex)
-        {
-            TempData["ToastMessage"] = ex.Message;
-            TempData["ToastVariant"] = "error";
-            return RedirectToAction("Index");
-        }
-    }
-
     // Manual retry for a record stuck in Failed - nothing retries it automatically, regardless of
     // origin (no batch/background processing - client requirement, 2026-11-12). AJAX (JSON) -
     // called from both the Migration Details page and the Migration Monitoring list row action;
