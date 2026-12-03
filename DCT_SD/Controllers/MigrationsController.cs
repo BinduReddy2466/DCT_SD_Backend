@@ -142,8 +142,8 @@ public class MigrationsController : Controller
     // Streams a supporting document's actual source (DCT-SD) image via the Image Decryption API
     // (client requirement, 2026-11-28) - see MigrationService.GetDocumentImagePathAsync for the
     // stored path, and IImageDecryptionClient for the one common call every image viewer in this
-    // app goes through. There is no equivalent endpoint for the PHILARIS-RD (target) side:
-    // DestinationPath is a path on that external system, which this app has no access to at all.
+    // app goes through. For the PHILARIS-RD (target) side specifically, see DuplicateTargetImage
+    // below instead - that side has no file path at all, only an encrypted Base64 value.
     [HttpGet]
     public async Task<IActionResult> DocumentImage(int id, int documentId, CancellationToken cancellationToken)
     {
@@ -161,6 +161,37 @@ public class MigrationsController : Controller
         }
 
         if (!new FileExtensionContentTypeProvider().TryGetContentType(imagePath, out var contentType))
+        {
+            contentType = "application/octet-stream";
+        }
+
+        return File(result.Bytes, contentType);
+    }
+
+    // Streams the PHILARIS-RD (target) comparison image for a Duplicate SD document - the API's
+    // own response embeds this as an encrypted Base64 string directly in DestinationPath (client
+    // confirmation, 2026-12-03), so it goes through the decrypt-by-value endpoint instead of
+    // decrypt-by-path. Returns NotFound for every failure reason (no such document, not a
+    // Duplicate SD, no DestinationPath recorded, or the decryption call itself failing) - the
+    // frontend already falls back to a placeholder image whenever this request doesn't succeed,
+    // same as it does for DocumentImage above.
+    [HttpGet]
+    public async Task<IActionResult> DuplicateTargetImage(int id, int documentId, CancellationToken cancellationToken)
+    {
+        var (encryptedBase64, fileName) = await _migrationService.GetDuplicateTargetImageDataAsync(id, documentId, cancellationToken);
+        if (string.IsNullOrWhiteSpace(encryptedBase64) || string.IsNullOrWhiteSpace(fileName))
+        {
+            return NotFound();
+        }
+
+        var result = await _imageDecryptionClient.GetDecryptedImageFromBase64Async(fileName, encryptedBase64, cancellationToken);
+        if (!result.IsSuccess || result.Bytes is null)
+        {
+            _logger.LogError("DuplicateTargetImage: could not decrypt image for MigrationRecord {Id}, MigrationDocument {DocumentId}: {Error}", id, documentId, result.ErrorMessage);
+            return NotFound();
+        }
+
+        if (!new FileExtensionContentTypeProvider().TryGetContentType(fileName, out var contentType))
         {
             contentType = "application/octet-stream";
         }

@@ -275,37 +275,22 @@
     var DUPLICATE_FAMILY = ['DuplicateSd'];
     var compareUrlBase = card.getAttribute('data-compare-url-base');
     var documentImageUrlBase = card.getAttribute('data-document-image-url-base');
+    var duplicateTargetImageUrlBase = card.getAttribute('data-duplicate-target-image-url-base');
 
     function sourceImageUrl(doc) {
       return documentImageUrlBase + (documentImageUrlBase.indexOf('?') === -1 ? '?' : '&') + 'documentId=' + doc.id;
     }
 
-    function mimeTypeForFileName(name) {
-      var ext = (name || '').split('.').pop().toLowerCase();
-      switch (ext) {
-        case 'jpg':
-        case 'jpeg': return 'image/jpeg';
-        case 'png': return 'image/png';
-        case 'gif': return 'image/gif';
-        case 'bmp': return 'image/bmp';
-        case 'tif':
-        case 'tiff': return 'image/tiff';
-        case 'webp': return 'image/webp';
-        default: return 'image/jpeg';
-      }
-    }
-
-    // For a Duplicate SD result, the SD Auto Conversion API's DestinationPath field carries the
-    // Base64-encoded bytes of the existing PHILARIS-RD (target) image, not a real file path (see
-    // MigrationDocument.DestinationPath) - decode it for the right-hand pane instead of the
-    // placeholder. Falls back to the placeholder if it's missing or not valid Base64 (e.g. an
-    // older record created before this field carried image data).
-    function duplicateTargetImageUrl(doc, displayName) {
-      var raw = doc.destinationPath ? doc.destinationPath.replace(/\s+/g, '') : '';
-      if (raw && /^[A-Za-z0-9+/]+=*$/.test(raw)) {
-        return 'data:' + mimeTypeForFileName(displayName) + ';base64,' + raw;
-      }
-      return window.dctPlaceholderImage(displayName);
+    // For a Duplicate SD result, the SD Auto Conversion API's own response puts the existing
+    // PHILARIS-RD image's bytes in DestinationPath as an ENCRYPTED Base64 string (client
+    // confirmation, 2026-12-03) - it has to go through the server's own decrypt-by-value call
+    // (DuplicateTargetImage -> IImageDecryptionClient.GetDecryptedImageFromBase64Async), the same
+    // way sourceImageUrl's DocumentImage already decrypts the DCT-SD side by path. The placeholder
+    // fallback (missing/invalid Base64, or the decryption call itself failing) is handled by the
+    // onerror listener wired up at the render() call site below, since none of that can be
+    // determined client-side anymore once this is a real request instead of an inline data: URI.
+    function duplicateTargetImageUrl(doc) {
+      return duplicateTargetImageUrlBase + (duplicateTargetImageUrlBase.indexOf('?') === -1 ? '?' : '&') + 'documentId=' + doc.id;
     }
 
     var singleViewer = window.DctDocViewer.create(document.getElementById('migrationViewerSingle'));
@@ -472,7 +457,19 @@
         // (100%) rather than auto-scaling to fill the frame.
         leftViewer.load(sourceImageUrl(doc), doc.fileName, { fitOnLoad: false });
         var rightName = doc.existingFileName || doc.fileName;
-        rightViewer.load(duplicateTargetImageUrl(doc, rightName), rightName, { fitOnLoad: false });
+        rightViewer.load(duplicateTargetImageUrl(doc), rightName, { fitOnLoad: false });
+        // Placeholder fallback (client spec, 2026-12-03): missing/invalid encrypted Base64, or the
+        // decryption call itself failing, all surface as this request simply not succeeding - the
+        // server-side DuplicateTargetImage action already returns a plain 404 for every one of
+        // those cases, so a single onerror listener covers all three. One-time (self-clearing) so
+        // a genuine placeholder image failing to load can't loop.
+        var rightImageEl = document.querySelector('#migrationViewerRight [data-viewer-image]');
+        if (rightImageEl) {
+          rightImageEl.onerror = function () {
+            rightImageEl.onerror = null;
+            rightImageEl.src = window.dctPlaceholderImage(rightName);
+          };
+        }
       } else {
         dualWrap.classList.add('d-none');
         singleWrap.classList.remove('d-none');

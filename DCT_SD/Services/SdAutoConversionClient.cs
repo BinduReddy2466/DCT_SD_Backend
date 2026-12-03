@@ -81,7 +81,7 @@ public class SdAutoConversionClient : ISdAutoConversionClient
                         IsSuccess = false,
                         HttpStatusCode = (int)response.StatusCode,
                         RawResponseJson = body,
-                        ErrorMessage = $"The SD Auto Conversion service reported an error (HTTP {(int)response.StatusCode}).",
+                        ErrorMessage = ExtractErrorDetail(body) ?? $"The SD Auto Conversion service reported an error (HTTP {(int)response.StatusCode}).",
                     };
                 }
 
@@ -117,6 +117,25 @@ public class SdAutoConversionClient : ISdAutoConversionClient
             {
                 await stream.DisposeAsync();
             }
+        }
+    }
+
+    // Pulls the human-readable "detail" out of the RFC 7807 Problem Details body the service
+    // returns for a failure response (e.g. "Unable to save the image because the image storage
+    // server is unavailable." / "Unable to connect to the RD database. Please try again later.") -
+    // this becomes the Reason for Failing shown on the Entry Record, instead of just "HTTP 503"
+    // (client requirement, 2026-12-03). Returns null (falling back to the generic HTTP-code
+    // message) if the body isn't this shape or has no detail.
+    private static string? ExtractErrorDetail(string body)
+    {
+        try
+        {
+            var error = JsonSerializer.Deserialize<SdAutoConversionErrorResponseDto>(body, JsonOptions);
+            return string.IsNullOrWhiteSpace(error?.Detail) ? null : error.Detail;
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 

@@ -15,6 +15,12 @@ public interface IMigrationService
     // creates these rows - see MigrationService's own XML comment for the full rationale.
     Task ProcessEntryNumbersSequentiallyAsync(IReadOnlyList<int> migrationRecordIds, CancellationToken cancellationToken = default);
     Task<string?> GetDocumentImagePathAsync(int migrationId, int documentId, CancellationToken cancellationToken = default);
+
+    // The PHILARIS-RD comparison image for a Duplicate SD document - EncryptedBase64 is the raw
+    // (still-encrypted) value stored in MigrationDocuments.DestinationPath for that one API
+    // response, not a file path. Null (both values) when the document isn't found, isn't
+    // Status = DuplicateSd, or has no DestinationPath recorded yet.
+    Task<(string? EncryptedBase64, string? FileName)> GetDuplicateTargetImageDataAsync(int migrationId, int documentId, CancellationToken cancellationToken = default);
     Task<MigrationDetailDto> InsertAsNewDocumentAsync(int migrationId, int documentId, string remarks, CancellationToken cancellationToken = default);
     Task<MigrationDetailDto> ConfirmDuplicateAsync(int migrationId, int documentId, string remarks, CancellationToken cancellationToken = default);
     Task<MigrationDetailDto> SaveCorrectionsAsync(int id, SaveMigrationCorrectionsRequestDto request, CancellationToken cancellationToken = default);

@@ -204,6 +204,38 @@ public class MigrationService : IMigrationService
         };
     }
 
+    // Title-level Migration Status (client spec, 2026-12-03): a distinct, 3-value set - unlike
+    // the Entry-level ConsolidatedMigrationStatus above (6 values, including "All Duplicate" and
+    // "Ready for Migration"), this column only ever shows N/A/Migrated/Failed Migration. "Already
+    // Associated" (ComputeTitleTargetSystemValidationAsync, computed from DCT's own migration
+    // history and independent of this record's own SdStatus/"All Duplicate" outcome) maps
+    // directly to spec item (a): "N/A - Title Record is already associated with the target Entry
+    // Record." Returns null (rendered as "—") while the record hasn't reached a Completed/Failed
+    // outcome yet - the spec defines no value for that case.
+    private static string? TitleLevelMigrationStatus(MigrationRecord t, string alreadyAssociatedValue)
+    {
+        if (t.TitleTargetSystemValidation == alreadyAssociatedValue)
+        {
+            return "N/A";
+        }
+
+        if (t.ProcessingStatus.HasValue)
+        {
+            return t.ProcessingStatus.Value switch
+            {
+                MigrationProcessingStatus.Completed => "Migrated",
+                MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending => "Failed Migration",
+                _ => null,
+            };
+        }
+
+        return t.MigrationStatus switch
+        {
+            MigrationStatus.MigratedToExisting or MigrationStatus.MigratedAsNew => "Migrated",
+            _ => null,
+        };
+    }
+
     // Both OcrExtractionRecords.EntryNumberRange and ManualValidationRequests.EntryNumberRange
     // (MigrationRecord.RangeEntryNumber's two possible sources) default to the literal string "0"
     // when no real range has ever been set - that default isn't a meaningful range to show, so it
@@ -337,7 +369,8 @@ public class MigrationService : IMigrationService
             .OrderByDescending(h => h.CreatedAt)
             .ToListAsync(cancellationToken);
 
-        return MapToDetail(record, titleRecords, history, isTargetRdNotIdentified, canMarkReadyForMigration, canTriggerReadyForMigration, canReadyForMigrationSystem, userActions);
+        var alreadyAssociatedTitleValue = _configuration["TargetSystemValidation:ExistingTitleValue"] ?? "Already Associated";
+        return MapToDetail(record, titleRecords, history, isTargetRdNotIdentified, canMarkReadyForMigration, canTriggerReadyForMigration, canReadyForMigrationSystem, userActions, alreadyAssociatedTitleValue);
     }
 
     // Streams a supporting document's image straight from disk, using SourceImagePath - the
@@ -351,6 +384,20 @@ public class MigrationService : IMigrationService
             .Where(d => d.Id == documentId && d.MigrationRecordId == migrationId)
             .Select(d => d.SourceImagePath)
             .FirstOrDefaultAsync(cancellationToken);
+
+    // See IMigrationService's own XML comment - only ever meaningful for Status = DuplicateSd,
+    // where DestinationPath holds the encrypted Base64 the SD Auto Conversion API's own response
+    // returned for the existing PHILARIS-RD image, not a real file path (client confirmation,
+    // 2026-12-03).
+    public async Task<(string? EncryptedBase64, string? FileName)> GetDuplicateTargetImageDataAsync(int migrationId, int documentId, CancellationToken cancellationToken = default)
+    {
+        var document = await _context.MigrationDocuments.AsNoTracking()
+            .Where(d => d.Id == documentId && d.MigrationRecordId == migrationId && d.Status == MigrationDocumentStatus.DuplicateSd)
+            .Select(d => new { d.DestinationPath, d.FileName })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        return document is null ? (null, null) : (document.DestinationPath, document.FileName);
+    }
 
     // The ONLY place that ever calls the external SD Auto Conversion API, regardless of origin.
     // No UI on Migration Monitoring triggers this directly anymore (client requirement,
@@ -1456,7 +1503,8 @@ public class MigrationService : IMigrationService
         bool canMarkReadyForMigration,
         bool canTriggerReadyForMigration,
         bool canReadyForMigrationSystem,
-        IReadOnlyList<RecordHistory> userActions) => new()
+        IReadOnlyList<RecordHistory> userActions,
+        string alreadyAssociatedTitleValue) => new()
     {
         Id = r.Id,
         RequestNumber = r.RequestNumber,
@@ -1536,7 +1584,7 @@ public class MigrationService : IMigrationService
             Title = t.Title,
             TitleSequence = t.TitleSequence,
             MigrationType = t.MigrationType?.ToString(),
-            MigrationStatus = ConsolidatedMigrationStatus(t),
+            MigrationStatus = TitleLevelMigrationStatus(t, alreadyAssociatedTitleValue) ?? string.Empty,
             // Associated Title-level value ("Already Associated"/"Associated") - distinct from
             // t.TargetSystemValidation, which is this same row's own Entry Record-level value
             // ("Existing"/"Not Existing"). Every sibling here (including the currently-opened

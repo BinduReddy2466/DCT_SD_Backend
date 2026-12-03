@@ -127,21 +127,65 @@ public class OcrAutoMigrationHostedService : BackgroundService
 
         try
         {
-            var newIds = await manualValidationService.CreateMigrationRecordsForOcrExtractionAsync(ocrRecord, cancellationToken);
-            if (newIds.Count > 0)
+            await manualValidationService.CreateMigrationRecordsForOcrExtractionAsync(ocrRecord, cancellationToken);
+
+            // Resubmits every MigrationRecord tied to this OcrExtractionRecord that's still
+            // outstanding (not just the ones CreateMigrationRecordsForOcrExtractionAsync just
+            // created) - on a retry tick it returns none at all, since every combination already
+            // exists from the earlier attempt (its own "only create what's missing" idempotency),
+            // so without this a record whose external API call previously failed (e.g. the RD
+            // database or image storage server being temporarily unavailable - see
+            // SdAutoConversionClient/ExtractErrorDetail) would otherwise never actually be
+            // resubmitted again, even though ProcessingStatus = RetryPending says it's eligible.
+            // The exact same sequential, per-record-isolated API-calling path every
+            // Manual-Validation-origin MigrationRecord already goes through - full reuse,
+            // including its own failure handling and "never stops the rest" guarantee.
+            var outstandingIds = await context.MigrationRecords.AsNoTracking()
+                .Where(m => m.OcrExtractionRecordId == id
+                    && (m.ProcessingStatus == null || m.ProcessingStatus == MigrationProcessingStatus.RetryPending))
+                .Select(m => m.Id)
+                .ToListAsync(cancellationToken);
+
+            if (outstandingIds.Count > 0)
             {
-                // The exact same sequential, per-record-isolated API-calling path every
-                // Manual-Validation-origin MigrationRecord already goes through - full reuse,
-                // including its own failure handling and "never stops the rest" guarantee.
-                await migrationService.ProcessEntryNumbersSequentiallyAsync(newIds, cancellationToken);
+                await migrationService.ProcessEntryNumbersSequentiallyAsync(outstandingIds, cancellationToken);
             }
 
-            await context.OcrExtractionRecords
-                .Where(o => o.Id == id)
-                .ExecuteUpdateAsync(s => s
-                    .SetProperty(o => o.AutoMigrationStatus, MigrationProcessingStatus.Completed)
-                    .SetProperty(o => o.AutoMigrationCompletedAt, DateTime.UtcNow),
-                    cancellationToken);
+            // Only marks this OcrExtractionRecord fully Completed once none of the MigrationRecords
+            // it created are still RetryPending. A per-record API failure never throws here
+            // (SdAutoConversionClient is designed to never throw for an ordinary request failure) -
+            // it just leaves that record at ProcessingStatus = RetryPending - so unconditionally
+            // marking Completed right after the call above would silently swallow a transient
+            // failure forever, since AutoMigrationStatus == Completed is excluded from every future
+            // poll tick (see the eligibility query above). Checking here instead makes a transient
+            // failure retried automatically on a later tick (client confirmation, 2026-12-03), same
+            // as RetryPending already means everywhere else in this app. A record stuck at the
+            // rarer, non-retryable ProcessingStatus = Failed (see ProcessEntryNumbersSequentiallyAsync's
+            // own catch block) is deliberately not checked here - it's left for a human to resolve
+            // via the existing manual Reprocess button on Migration Monitoring instead (which always
+            // requires Remarks), independent of this flag; re-querying it forever would otherwise
+            // spin this background service on an unfixable record.
+            var stillRetryingCount = await context.MigrationRecords.AsNoTracking()
+                .CountAsync(m => m.OcrExtractionRecordId == id && m.ProcessingStatus == MigrationProcessingStatus.RetryPending, cancellationToken);
+
+            if (stillRetryingCount == 0)
+            {
+                await context.OcrExtractionRecords
+                    .Where(o => o.Id == id)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(o => o.AutoMigrationStatus, MigrationProcessingStatus.Completed)
+                        .SetProperty(o => o.AutoMigrationCompletedAt, DateTime.UtcNow),
+                        cancellationToken);
+            }
+            else
+            {
+                await context.OcrExtractionRecords
+                    .Where(o => o.Id == id)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(o => o.AutoMigrationStatus, MigrationProcessingStatus.RetryPending)
+                        .SetProperty(o => o.AutoMigrationLastFailureReason, $"{stillRetryingCount} Migration Record(s) created from this record have not completed successfully yet - see Migration Monitoring for details."),
+                        cancellationToken);
+            }
         }
         catch (BusinessValidationException ex)
         {
