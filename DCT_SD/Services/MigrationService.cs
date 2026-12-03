@@ -74,17 +74,21 @@ public class MigrationService : IMigrationService
                 t.Title != null && t.Title.ToLower().Contains(term)));
         }
 
-        // Filters by the same consolidated 5-value status ConsolidatedMigrationStatus computes
-        // for display (Index.cshtml's dropdown offers exactly these 5 literal strings) - expressed
-        // directly as a SQL-translatable Where on the two underlying columns rather than
-        // re-parsing a MigrationStatus enum value, since the consolidated model spans both
-        // ProcessingStatus and MigrationStatus.
+        // Filters by the same consolidated status values ConsolidatedMigrationStatus computes
+        // for display (Index.cshtml's dropdown offers exactly these literal strings) - expressed
+        // directly as a SQL-translatable Where on the underlying columns rather than re-parsing a
+        // MigrationStatus enum value, since the consolidated model spans both ProcessingStatus and
+        // MigrationStatus (and, for "All Duplicate", SdStatus too).
         query = request.MigrationStatus switch
         {
             "Migrating" => query.Where(r => r.ProcessingStatus == MigrationProcessingStatus.Processing),
+            // "Migrated" excludes the All-Duplicate case below - that's its own distinct filter
+            // value now, matching what the column actually displays (client spec, item f).
             "Migrated" => query.Where(r =>
-                r.ProcessingStatus == MigrationProcessingStatus.Completed ||
+                (r.ProcessingStatus == MigrationProcessingStatus.Completed && r.SdStatus != SupportingDocumentStatus.AllDuplicate) ||
                 (r.ProcessingStatus == null && (r.MigrationStatus == MigrationStatus.MigratedToExisting || r.MigrationStatus == MigrationStatus.MigratedAsNew))),
+            "All Duplicate" => query.Where(r =>
+                r.ProcessingStatus == MigrationProcessingStatus.Completed && r.SdStatus == SupportingDocumentStatus.AllDuplicate),
             "Failed Migration" => query.Where(r =>
                 r.ProcessingStatus == MigrationProcessingStatus.Failed || r.ProcessingStatus == MigrationProcessingStatus.RetryPending),
             "Ready for Migration" => query.Where(r =>
@@ -181,6 +185,10 @@ public class MigrationService : IMigrationService
             return r.ProcessingStatus.Value switch
             {
                 MigrationProcessingStatus.Processing => "Migrating",
+                // Client spec, item (f): "All Duplicate" - completed, but every supporting document
+                // was a duplicate, none genuinely migrated - takes priority over the general
+                // "Migrated" case below for that one specific, already-computed SdStatus value.
+                MigrationProcessingStatus.Completed when r.SdStatus == SupportingDocumentStatus.AllDuplicate => "All Duplicate",
                 MigrationProcessingStatus.Completed => "Migrated",
                 MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending => "Failed Migration",
                 MigrationProcessingStatus.Pending => "Ready for Migration",
@@ -296,16 +304,27 @@ public class MigrationService : IMigrationService
             && ConsolidatedMigrationStatus(record) != "Migrated";
 
         // Shows the unified "Ready for Migration" button for AutomatedOcr ("System") records
-        // specifically (added 2026-12-01) - deliberately separate from canMarkReadyForMigration/
-        // canTriggerReadyForMigration above (both stay exactly as they were, for legacy
-        // SystemMigration rows only). This is a VISIBILITY condition only - just "not already
-        // fully Migrated" - the button itself stays disabled client-side (same
-        // targetRdNotIdentified || hasPendingDocumentType check the legacy rd-fix button already
-        // uses) until RD Code resolves and no document is still unclassified ("Others"), so the
-        // user always sees the button and what's still blocking it, rather than it appearing out
-        // of nowhere only once everything's already done.
+        // specifically (added 2026-12-01, simplified 2026-12-02 per direct client clarification:
+        // this button's entire purpose is the "Others" document correction + resubmit flow - it has
+        // nothing to do with overall Migration Status/SdStatus). VISIBILITY is simply "this record
+        // has at least one document that's still correctable" - the exact same condition each
+        // document's own CanChangeDocumentType uses below (CodeLookupId is null - never classified
+        // at all - OR it was originally Others and hasn't actually migrated successfully yet). This
+        // naturally covers every stage of the flow: an uncorrected Others document keeps the button
+        // visible (but client-side disabled until corrected - see
+        // migration-details.js/hasPendingDocumentType), a just-corrected-but-not-yet-resubmitted one
+        // keeps it visible AND enabled, and once that document actually succeeds
+        // (Migrated/DuplicateSd/InsertedAsNew/ConfirmedDuplicate) it no longer counts, so the button
+        // disappears once nothing is left to correct - regardless of what the overall record status
+        // displays. Deliberately separate from canMarkReadyForMigration/canTriggerReadyForMigration
+        // above (both stay exactly as they were, for legacy SystemMigration rows only) - Manual
+        // Validation keeps relying solely on Reprocess, this stays AutomatedOcr-only.
         var canReadyForMigrationSystem = record.MigrationType == MigrationType.AutomatedOcr
-            && ConsolidatedMigrationStatus(record) != "Migrated";
+            && record.Documents.Any(d => d.CodeLookupId is null
+                || (d.WasOriginallyOthers && d.Status is not (MigrationDocumentStatus.Migrated
+                    or MigrationDocumentStatus.DuplicateSd
+                    or MigrationDocumentStatus.InsertedAsNew
+                    or MigrationDocumentStatus.ConfirmedDuplicate)));
 
         // Action History (spec section 10): merges the existing trigger-based MigrationRecords_Log
         // audit trail (`history` above - system-level processing transitions) with user-initiated
@@ -945,8 +964,14 @@ public class MigrationService : IMigrationService
             var resolvedOrMigratedCount = documents.Count(s =>
                 s is MigrationDocumentStatus.Migrated or MigrationDocumentStatus.InsertedAsNew or MigrationDocumentStatus.ConfirmedDuplicate);
 
+            // AllDuplicate requires every document to actually be a duplicate (client spec, item c:
+            // "ALL supporting document images... were identified as duplicates") - a Duplicate SD +
+            // N/A mix with nothing resolved doesn't qualify (notApplicableCount must be 0), and
+            // instead falls to the PartiallyMigrated catch-all (item g) below.
             newStatus = duplicateCount > 0
-                ? (resolvedOrMigratedCount == 0 ? SupportingDocumentStatus.AllDuplicate : SupportingDocumentStatus.PartiallyDuplicate)
+                ? (resolvedOrMigratedCount > 0
+                    ? SupportingDocumentStatus.PartiallyDuplicate
+                    : (notApplicableCount == 0 ? SupportingDocumentStatus.AllDuplicate : SupportingDocumentStatus.PartiallyMigrated))
                 : notApplicableCount > 0
                     ? SupportingDocumentStatus.MigratedWithNA
                     : SupportingDocumentStatus.AllMigrated;
@@ -1141,10 +1166,23 @@ public class MigrationService : IMigrationService
     public async Task TriggerReadyForMigrationAsync(int id, CancellationToken cancellationToken = default)
     {
         var record = await _context.MigrationRecords.AsNoTracking()
+            .Include(r => r.Documents)
             .FirstOrDefaultAsync(r => r.Id == id, cancellationToken)
             ?? throw new NotFoundException("Migration record", id);
 
-        if (record.SdStatus != SupportingDocumentStatus.MigratedWithNA || ConsolidatedMigrationStatus(record) == "Migrated")
+        // AutomatedOcr/"System" records (2026-12-02): re-checks the exact same "still has a
+        // correctable Others document" condition GetByIdAsync's canReadyForMigrationSystem computes
+        // for button visibility - see that flag's comment. Independent of overall Migration
+        // Status/SdStatus entirely, per direct client clarification.
+        var hasCorrectableOthersDocument = record.MigrationType == MigrationType.AutomatedOcr
+            && record.Documents.Any(d => d.CodeLookupId is null
+                || (d.WasOriginallyOthers && d.Status is not (MigrationDocumentStatus.Migrated
+                    or MigrationDocumentStatus.DuplicateSd
+                    or MigrationDocumentStatus.InsertedAsNew
+                    or MigrationDocumentStatus.ConfirmedDuplicate)));
+
+        if (!hasCorrectableOthersDocument
+            && (record.SdStatus != SupportingDocumentStatus.MigratedWithNA || ConsolidatedMigrationStatus(record) == "Migrated"))
         {
             throw new ConflictException("This Entry Record is not eligible for Ready for Migration.");
         }
@@ -1489,6 +1527,7 @@ public class MigrationService : IMigrationService
                         or MigrationDocumentStatus.DuplicateSd
                         or MigrationDocumentStatus.InsertedAsNew
                         or MigrationDocumentStatus.ConfirmedDuplicate)),
+                IsUnclassified = d.CodeLookupId is null,
             })
             .ToArray(),
         TitleRecords = titleRecords.Select(t => new MigrationTitleRecordDto

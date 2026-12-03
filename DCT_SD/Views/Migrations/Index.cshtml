@@ -38,10 +38,11 @@
             <select class="form-select" id="MigrationStatus" name="MigrationStatus">
                 <option value="">Select</option>
                 @{
-                    // The 5 consolidated values MigrationService.ConsolidatedMigrationStatus can
-                    // ever return - not the raw MigrationStatus enum, which no longer matches what
-                    // the list/details page actually display.
-                    var consolidatedStatuses = new[] { "Ready for Migration", "N/A", "Migrated", "Failed Migration", "Migrating" };
+                    // The consolidated values MigrationService.ConsolidatedMigrationStatus can ever
+                    // return - not the raw MigrationStatus enum, which no longer matches what the
+                    // list/details page actually display. "All Duplicate" added 2026-12-02 (client
+                    // spec, item f).
+                    var consolidatedStatuses = new[] { "Ready for Migration", "N/A", "Migrated", "All Duplicate", "Failed Migration", "Migrating" };
                 }
                 @foreach (var status in consolidatedStatuses)
                 {

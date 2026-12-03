@@ -21,4 +21,12 @@ public class MigrationDocumentDto
     // True when this document's Document Type is still "Others" - drives whether the Document
     // Type cell shows a searchable dropdown or read-only text (spec section 2.2).
     public bool CanChangeDocumentType { get; set; }
+
+    // True only when CodeLookupId is genuinely still null (never classified at all) - unlike
+    // CanChangeDocumentType, this does NOT stay true just because a correction hasn't been
+    // resubmitted yet. Used specifically to gate the System "Ready for Migration" button: that
+    // button should stay disabled while a document has never been given a real type, but must be
+    // able to re-enable once it's been corrected and is merely waiting to be resubmitted (see
+    // migration-details.js's hasPendingDocumentType check, 2026-12-02).
+    public bool IsUnclassified { get; set; }
 }

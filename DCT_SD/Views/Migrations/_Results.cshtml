@@ -30,7 +30,6 @@
             {
                 @foreach (var item in Model.Items)
                 {
-                    var isSystemMigration = item.MigrationType == "SystemMigration";
                     // item.MigrationStatus is already the final display text (MigrationService.DisplayMigrationStatus).
                     var migrationStatusDisplay = item.MigrationStatus;
                     <tr data-entry-row="@item.Id">
@@ -61,7 +60,7 @@
                         <td class="cell-wrap">@(item.ReasonForFailing ?? "—")</td>
                         <td><status-badge status="@StatusDisplay.SdStatusToDisplay(item.SdStatus)"></status-badge></td>
                         <td>@(item.TargetSystemActivationStatus ?? "—")</td>
-                        <td>@(isSystemMigration ? "System Migration" : item.MigrationType == "ManualValidation" ? "Manual Validation" : "—")</td>
+                        <td>@(item.MigrationType is null ? "—" : StatusDisplay.MigrationTypeToDisplay(item.MigrationType))</td>
                         <td>@(item.ProcessedBy ?? "—")</td>
                         <td>
                             @if (!item.CanView)

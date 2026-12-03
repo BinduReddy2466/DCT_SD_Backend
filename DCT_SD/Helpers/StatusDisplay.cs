@@ -19,6 +19,7 @@ public static class StatusDisplay
         ["AllDuplicate"] = "All Supporting Documents are Duplicate SD",
         ["MigratedWithNA"] = "Supporting Documents Migrated with N/A",
         ["Failed"] = "Failed",
+        ["PartiallyMigrated"] = "Partially Migrated",
     };
 
     private static readonly Dictionary<string, string> ManualValidationStatusMap = new()
@@ -43,7 +44,7 @@ public static class StatusDisplay
     private static readonly Dictionary<string, string> MigrationTypeMap = new()
     {
         ["SystemMigration"] = "System Migration",
-        ["ManualValidation"] = "Manual Validation",
+        ["ManualValidation"] = "Manual",
         ["AutomatedOcr"] = "System",
     };
 

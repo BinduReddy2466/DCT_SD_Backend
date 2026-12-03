@@ -289,6 +289,7 @@ public class MigrationsController : Controller
                 isTargetRdNotIdentified = detail.IsTargetRdNotIdentified,
                 canMarkReadyForMigration = detail.CanMarkReadyForMigration,
                 canTriggerReadyForMigration = detail.CanTriggerReadyForMigration,
+                canReadyForMigrationSystem = detail.CanReadyForMigrationSystem,
                 documents = detail.Documents,
             });
         }

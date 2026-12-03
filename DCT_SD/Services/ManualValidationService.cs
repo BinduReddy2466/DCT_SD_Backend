@@ -1398,6 +1398,9 @@ public class ManualValidationService : IManualValidationService
                 DocumentJson = ocrRecord.DocumentsJson,
                 RangeEntryNumber = rangeValue,
                 EntryNumberRangeCsv = ocrRecord.EntryNumberRange,
+                // No logged-in user initiates this path (OcrAutoMigrationHostedService runs with no
+                // HttpContext) - "Processed By" shows "System" rather than staying blank, 2026-12-02.
+                ProcessedByUsername = "System",
             };
 
             foreach (var item in documentItems)

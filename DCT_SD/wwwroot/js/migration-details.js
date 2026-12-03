@@ -120,7 +120,11 @@
       // still needing a Document Type) - so it now uses the exact same
       // targetRdNotIdentified || hasPendingDocumentType check the rd-fix mode already used,
       // instead of always being enabled the moment it's shown.
-      var hasPendingDocumentType = documents.some(function (d) { return d.canChangeDocumentType; });
+      // Changed 2026-12-02: checks isUnclassified (CodeLookupId genuinely still null), not
+      // canChangeDocumentType - the latter also stays true for a document that WAS corrected but
+      // hasn't been resubmitted yet (so it can still be re-edited), which would otherwise keep
+      // this button disabled forever right after the very correction meant to enable it.
+      var hasPendingDocumentType = documents.some(function (d) { return d.isUnclassified; });
       btn.disabled = targetRdNotIdentified || hasPendingDocumentType;
       btn.title = btn.disabled
         ? 'Complete and save all pending corrections (' + [targetRdNotIdentified ? 'RD Code' : null, hasPendingDocumentType ? 'Document Type' : null].filter(Boolean).join(', ') + ') before marking this Entry Record Ready for Migration.'
@@ -676,7 +680,11 @@
             }
             var readyBtn = document.getElementById('migrationReadyForMigrationBtn');
             if (readyBtn) {
-              readyBtn.classList.toggle('d-none', !data.canMarkReadyForMigration && !data.canTriggerReadyForMigration);
+              // Bug fix 2026-12-02: this previously ignored canReadyForMigrationSystem entirely, so
+              // saving a Document Type correction on a System record would hide the button right
+              // after the very correction meant to re-enable it (both canMarkReadyForMigration and
+              // canTriggerReadyForMigration are always false for AutomatedOcr records).
+              readyBtn.classList.toggle('d-none', !data.canMarkReadyForMigration && !data.canTriggerReadyForMigration && !data.canReadyForMigrationSystem);
               readyBtn.setAttribute('data-rfm-mode', data.canMarkReadyForMigration ? 'rd-fix' : 'trigger');
             }
             targetRdNotIdentified = !!data.isTargetRdNotIdentified;
