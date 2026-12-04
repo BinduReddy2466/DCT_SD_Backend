@@ -20,7 +20,7 @@ public class StatusBadgeTagHelper : TagHelper
         ["Supporting Documents Migrated with Duplicate SD"] = "warn",
         ["All Supporting Documents are Duplicate SD"] = "err",
         ["Supporting Documents Migrated with N/A"] = "warn",
-        ["Partially Migrated"] = "warn",
+        ["Mixed Supporting Document Status"] = "warn",
         ["All Duplicate"] = "err",
         ["N/A"] = "neutral",
         ["Migrating"] = "info",

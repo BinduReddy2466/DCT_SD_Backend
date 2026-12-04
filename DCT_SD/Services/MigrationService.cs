@@ -82,19 +82,32 @@ public class MigrationService : IMigrationService
         query = request.MigrationStatus switch
         {
             "Migrating" => query.Where(r => r.ProcessingStatus == MigrationProcessingStatus.Processing),
-            // "Migrated" excludes the All-Duplicate case below - that's its own distinct filter
-            // value now, matching what the column actually displays (client spec, item f).
+            // "Migrated" excludes the Failed/All-Duplicate cases below and the Existing-entry case
+            // (client spec, items b/c/d, 2026-12-04: a completed record whose Target System
+            // Validation is "Existing" displays as "N/A" instead, and one with SdStatus Failed
+            // displays as "Failed Migration" regardless of Target System Validation) - all are
+            // their own distinct filter values now, matching what the column actually displays.
             "Migrated" => query.Where(r =>
-                (r.ProcessingStatus == MigrationProcessingStatus.Completed && r.SdStatus != SupportingDocumentStatus.AllDuplicate) ||
+                (r.ProcessingStatus == MigrationProcessingStatus.Completed && r.SdStatus != SupportingDocumentStatus.AllDuplicate && r.SdStatus != SupportingDocumentStatus.Failed && r.TargetSystemValidation != "Existing") ||
                 (r.ProcessingStatus == null && (r.MigrationStatus == MigrationStatus.MigratedToExisting || r.MigrationStatus == MigrationStatus.MigratedAsNew))),
             "All Duplicate" => query.Where(r =>
                 r.ProcessingStatus == MigrationProcessingStatus.Completed && r.SdStatus == SupportingDocumentStatus.AllDuplicate),
+            // Client spec, item (d), 2026-12-04: also matches a Completed record whose SdStatus is
+            // Failed (a document-level failure at any applicable level), not just the pre-existing
+            // whole-call Failed/RetryPending case - regardless of Target System Validation.
             "Failed Migration" => query.Where(r =>
-                r.ProcessingStatus == MigrationProcessingStatus.Failed || r.ProcessingStatus == MigrationProcessingStatus.RetryPending),
+                r.ProcessingStatus == MigrationProcessingStatus.Failed || r.ProcessingStatus == MigrationProcessingStatus.RetryPending
+                || (r.ProcessingStatus == MigrationProcessingStatus.Completed && r.SdStatus == SupportingDocumentStatus.Failed)),
             "Ready for Migration" => query.Where(r =>
                 r.ProcessingStatus == MigrationProcessingStatus.Pending ||
                 (r.ProcessingStatus == null && r.MigrationStatus == MigrationStatus.ReadyForMigration)),
-            "N/A" => query.Where(r => r.ProcessingStatus == null && r.MigrationStatus == null),
+            // Client spec, item (b), 2026-12-04: also matches a completed record whose Target
+            // System Validation is "Existing" (no migration was actually required), not just the
+            // pre-existing "never attempted at all" case - excluding SdStatus Failed, which now
+            // takes priority and filters under "Failed Migration" instead.
+            "N/A" => query.Where(r =>
+                (r.ProcessingStatus == MigrationProcessingStatus.Completed && r.SdStatus != SupportingDocumentStatus.AllDuplicate && r.SdStatus != SupportingDocumentStatus.Failed && r.TargetSystemValidation == "Existing") ||
+                (r.ProcessingStatus == null && r.MigrationStatus == null)),
             _ => query,
         };
 
@@ -114,17 +127,50 @@ public class MigrationService : IMigrationService
         // the default rather than letting an arbitrary page size through.
         var pageSize = request.PageSize is 10 or 25 or 50 or 100 ? request.PageSize : 25;
 
-        var totalCount = await query.CountAsync(cancellationToken);
-        var items = await query
-            .OrderByDescending(r => r.MigrationDate)
-            .ThenBy(r => r.Id)
+        // One row per (RdCode, RangeEntryNumber) group, not one row per MigrationRecords.Id
+        // (2026-12-04, client-confirmed: Titles sharing an Entry Number now go out in a single
+        // CreateSDConversion call - see ProcessMigrationGroupAsync - so they must not appear as
+        // separate list rows either, only as separate entries nested in that one row's Associated
+        // Title Records table, same grouping key GetByIdAsync already uses). Two-phase so this
+        // stays a single, simple, EF-translatable query rather than a fragile "first row per
+        // group" window-function pattern: page over the group keys first (cheap aggregate
+        // projection), then fetch just the representative (lowest Id) row per paged group. Every
+        // field MapToListItem reads ends up identical across a group's members once they're
+        // processed together (see ProcessMigrationGroupAsync), so the lowest-Id row alone is a
+        // faithful stand-in for the whole group - no new aggregation logic needed here.
+        var groupKeysQuery = query
+            .GroupBy(r => new { r.RdCode, r.RangeEntryNumber })
+            .Select(g => new
+            {
+                g.Key.RdCode,
+                g.Key.RangeEntryNumber,
+                MinId = g.Min(r => r.Id),
+                MaxDate = g.Max(r => r.MigrationDate),
+            });
+
+        var totalCount = await groupKeysQuery.CountAsync(cancellationToken);
+        var pageKeys = await groupKeysQuery
+            .OrderByDescending(g => g.MaxDate)
+            .ThenBy(g => g.MinId)
             .Skip((pageNumber - 1) * pageSize)
             .Take(pageSize)
             .ToListAsync(cancellationToken);
 
+        var representativeIds = pageKeys.Select(k => k.MinId).ToList();
+        var items = await _context.MigrationRecords.AsNoTracking()
+            .Where(r => representativeIds.Contains(r.Id))
+            .ToListAsync(cancellationToken);
+
+        // Re-apply the page's own ordering - the representative-row fetch above has no ORDER BY
+        // of its own, and a plain "WHERE Id IN (...)" is not guaranteed to come back in that list's
+        // order.
+        var orderedItems = pageKeys
+            .Join(items, k => k.MinId, r => r.Id, (k, r) => r)
+            .ToList();
+
         return new PagedResult<MigrationListItemDto>
         {
-            Items = items.Select(MapToListItem).ToArray(),
+            Items = orderedItems.Select(MapToListItem).ToArray(),
             TotalCount = totalCount,
             PageNumber = pageNumber,
             PageSize = pageSize,
@@ -185,10 +231,23 @@ public class MigrationService : IMigrationService
             return r.ProcessingStatus.Value switch
             {
                 MigrationProcessingStatus.Processing => "Migrating",
+                // Client spec, item (d), 2026-12-04: "Failed Migration" - a failure at any
+                // applicable migration level (e.g. Image Level) takes priority regardless of
+                // Target System Validation (Existing or Not Existing) - a record can be
+                // ProcessingStatus = Completed (at least one document still succeeded, so the
+                // combination isn't retried outright) while SdStatus = Failed (at least one
+                // document's migration failed outright) - that combination now displays "Failed
+                // Migration" here, ahead of All Duplicate/N-A/Migrated below.
+                MigrationProcessingStatus.Completed when r.SdStatus == SupportingDocumentStatus.Failed => "Failed Migration",
                 // Client spec, item (f): "All Duplicate" - completed, but every supporting document
                 // was a duplicate, none genuinely migrated - takes priority over the general
                 // "Migrated" case below for that one specific, already-computed SdStatus value.
                 MigrationProcessingStatus.Completed when r.SdStatus == SupportingDocumentStatus.AllDuplicate => "All Duplicate",
+                // Client spec, item (b)/(c), 2026-12-04: "N/A" vs "Migrated" is decided by this
+                // same completed call's own Target System Validation outcome - "Existing" means no
+                // migration was actually required (the Entry Record already existed in the target
+                // system), "Not Existing" means the migration genuinely happened.
+                MigrationProcessingStatus.Completed when r.TargetSystemValidation == "Existing" => "N/A",
                 MigrationProcessingStatus.Completed => "Migrated",
                 MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending => "Failed Migration",
                 MigrationProcessingStatus.Pending => "Ready for Migration",
@@ -463,7 +522,74 @@ public class MigrationService : IMigrationService
             .Include(r => r.Documents)
             .FirstAsync(r => r.Id == id, cancellationToken);
 
-        await ProcessMigrationAsync(tracked, titleSeq, isExplicitReprocess: false, cancellationToken);
+        await ProcessMigrationGroupAsync(new[] { (tracked, titleSeq) }, isExplicitReprocess: false, cancellationToken);
+    }
+
+    // Claims and submits every member of a (RdCode, RangeEntryNumber) group together in ONE
+    // CreateSDConversion call (2026-12-04, client-confirmed - see ProcessMigrationGroupAsync),
+    // used by ProcessEntryNumbersSequentiallyAsync whenever a group has more than one member.
+    // Unlike InitiateMigrationAsync (which throws for a single bad record, since that's a direct
+    // user-reachable action), a member that fails validation here is marked Failed individually
+    // and excluded from the group's own API call - one bad Title must not block its siblings from
+    // being submitted together.
+    private async Task InitiateMigrationGroupAsync(IReadOnlyList<int> groupIds, CancellationToken cancellationToken)
+    {
+        var claimedAt = DateTime.UtcNow;
+        var claimed = await _context.MigrationRecords
+            .Where(m => groupIds.Contains(m.Id) && (m.ProcessingStatus == null || m.ProcessingStatus == MigrationProcessingStatus.RetryPending))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(m => m.ProcessingStatus, MigrationProcessingStatus.Processing)
+                .SetProperty(m => m.ProcessingStartedAt, claimedAt)
+                .SetProperty(m => m.LastAttemptAt, claimedAt)
+                .SetProperty(m => m.AttemptCount, m => m.AttemptCount + 1)
+                .SetProperty(m => m.LastFailureReason, (string?)null),
+                cancellationToken);
+
+        if (claimed == 0)
+        {
+            // Nothing in this group was actually ours to claim (e.g. everything already claimed
+            // or completed by something else) - same as a single id's ConflictException, just a
+            // no-op rather than a throw since there's no one caller-reachable action to surface
+            // this to.
+            return;
+        }
+
+        var trackedRecords = await _context.MigrationRecords
+            .Include(r => r.Documents)
+            .Where(m => groupIds.Contains(m.Id) && m.ProcessingStatus == MigrationProcessingStatus.Processing && m.ProcessingStartedAt == claimedAt)
+            .ToListAsync(cancellationToken);
+
+        var trackedGroup = new List<(MigrationRecord Record, decimal TitleSeq)>();
+        foreach (var tracked in trackedRecords)
+        {
+            if (tracked.Documents.Count == 0)
+            {
+                tracked.ProcessingStatus = MigrationProcessingStatus.Failed;
+                tracked.LastFailureReason = "No supporting documents found for this Entry Record.";
+                continue;
+            }
+
+            if (!decimal.TryParse(tracked.TitleSequence, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var titleSeq))
+            {
+                tracked.ProcessingStatus = MigrationProcessingStatus.Failed;
+                tracked.LastFailureReason = "Title Sequence is missing or invalid for this Entry Record.";
+                continue;
+            }
+
+            trackedGroup.Add((tracked, titleSeq));
+        }
+
+        if (trackedGroup.Count != trackedRecords.Count)
+        {
+            await _context.SaveChangesAsync(cancellationToken);
+        }
+
+        if (trackedGroup.Count == 0)
+        {
+            return;
+        }
+
+        await ProcessMigrationGroupAsync(trackedGroup, isExplicitReprocess: false, cancellationToken);
     }
 
     // Drives migration for every entry number a single Manual Validation "Ready for Migration"
@@ -473,24 +599,48 @@ public class MigrationService : IMigrationService
     // item enqueued by ManualValidationController.ReadyForMigration via IBackgroundTaskQueue, so
     // this never runs on the request thread and the user's Confirm click returns immediately.
     //
-    // Each id is processed through the same InitiateMigrationAsync/ProcessMigrationAsync path a
-    // manual "Initiate Migration" click used to use - its atomic claim already makes a second call
-    // for the same id a safe no-op, so this loop needs no additional duplicate-prevention of its
-    // own. InitiateMigrationAsync only ever throws BEFORE that claim (NotFoundException,
-    // BusinessValidationException for no documents/invalid Title Sequence, or ConflictException if
-    // something else already claimed it) - everything after the claim is caught internally by
-    // ProcessMigrationAsync and always leaves the record in a terminal/retryable status with
-    // LastFailureReason set. A pre-claim throw does NOT update the record at all, so one is
-    // recorded here (guarded to never clobber a status InitiateMigrationAsync itself already set)
-    // - otherwise that entry would sit at ProcessingStatus = null forever with no failure reason
-    // shown anywhere on Migration Monitoring.
+    // Groups the given ids by (RdCode, RangeEntryNumber) first (2026-12-04, client-confirmed:
+    // Titles sharing an Entry Number now go out in a single CreateSDConversion call, not one call
+    // per id as this loop used to make) - group order preserves each group's first appearance in
+    // the input list, so this stays "sequential" in the same spirit as before: one Entry Number's
+    // call completes before the next starts. A group of exactly 1 goes through the exact same
+    // InitiateMigrationAsync/ProcessMigrationGroupAsync path a manual "Initiate Migration" click
+    // used to use - its atomic claim already makes a second call for the same id a safe no-op, so
+    // this loop needs no additional duplicate-prevention of its own. InitiateMigrationAsync only
+    // ever throws BEFORE that claim (NotFoundException, BusinessValidationException for no
+    // documents/invalid Title Sequence, or ConflictException if something else already claimed
+    // it) - everything after the claim is caught internally by ProcessMigrationGroupAsync and
+    // always leaves the record in a terminal/retryable status with LastFailureReason set. A
+    // pre-claim throw does NOT update the record at all, so one is recorded here (guarded to never
+    // clobber a status InitiateMigrationAsync itself already set) - otherwise that entry would sit
+    // at ProcessingStatus = null forever with no failure reason shown anywhere on Migration
+    // Monitoring.
     public async Task ProcessEntryNumbersSequentiallyAsync(IReadOnlyList<int> migrationRecordIds, CancellationToken cancellationToken = default)
     {
-        foreach (var id in migrationRecordIds)
+        var keys = await _context.MigrationRecords.AsNoTracking()
+            .Where(m => migrationRecordIds.Contains(m.Id))
+            .Select(m => new { m.Id, m.RdCode, m.RangeEntryNumber })
+            .ToListAsync(cancellationToken);
+
+        var keyById = keys.ToDictionary(k => k.Id, k => (k.RdCode, k.RangeEntryNumber));
+        var groups = migrationRecordIds
+            .Where(id => keyById.ContainsKey(id))
+            .GroupBy(id => keyById[id])
+            .Select(g => g.ToList())
+            .ToList();
+
+        foreach (var groupIds in groups)
         {
             try
             {
-                await InitiateMigrationAsync(id, cancellationToken);
+                if (groupIds.Count == 1)
+                {
+                    await InitiateMigrationAsync(groupIds[0], cancellationToken);
+                }
+                else
+                {
+                    await InitiateMigrationGroupAsync(groupIds, cancellationToken);
+                }
             }
             catch (ConflictException)
             {
@@ -499,9 +649,9 @@ public class MigrationService : IMigrationService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Sequential migration initiation failed for MigrationRecord {Id}.", id);
+                _logger.LogError(ex, "Sequential migration initiation failed for MigrationRecord(s) {Ids}.", string.Join(",", groupIds));
                 await _context.MigrationRecords
-                    .Where(m => m.Id == id && m.ProcessingStatus == null)
+                    .Where(m => groupIds.Contains(m.Id) && m.ProcessingStatus == null)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(m => m.ProcessingStatus, MigrationProcessingStatus.Failed)
                         .SetProperty(m => m.LastFailureReason, Truncate(ex.Message, 500))
@@ -512,29 +662,46 @@ public class MigrationService : IMigrationService
         }
     }
 
-    // Shared by InitiateMigrationAsync and ReprocessAsync - "tracked" must already be claimed
-    // (ProcessingStatus = Processing) by the caller before this is called; this only does the
-    // actual submit-and-process-response work and the Processing -> terminal-status transition,
-    // identically regardless of which origin (Manual Validation or System Migration) or which
-    // action (first attempt or Reprocess) claimed it. isExplicitReprocess suppresses this method's
-    // own "Attempt N completed successfully" auto-logging (below) when the caller is
-    // ReprocessAsync, which always writes its own "Reprocess Migration" entry (with the user's
-    // actual remarks) right after this returns - without the flag, a Reprocess click would log
-    // two separate "Reprocess Migration" entries for the same action.
-    private async Task ProcessMigrationAsync(MigrationRecord tracked, decimal titleSeq, bool isExplicitReprocess, CancellationToken cancellationToken)
+    // Shared by InitiateMigrationAsync, InitiateMigrationGroupAsync and ReprocessAsync -
+    // "trackedGroup" must already be claimed (ProcessingStatus = Processing) by the caller before
+    // this is called; this only does the actual submit-and-process-response work and the
+    // Processing -> terminal-status transition, identically regardless of which origin (Manual
+    // Validation or System Migration) or which action (first attempt or Reprocess) claimed it.
+    //
+    // Generalized 2026-12-04 (client-confirmed grouping) from a single-record method to a group of
+    // 1+ records sharing the same (RdCode, RangeEntryNumber) - every Title Sequence sharing an
+    // Entry Number now goes out in ONE CreateSDConversion call together, carrying the group's
+    // shared supporting documents once. A group of exactly 1 (InitiateMigrationAsync's own call
+    // site) behaves identically to the pre-grouping single-record method: the loops below all run
+    // exactly once, over that one member.
+    //
+    // isExplicitReprocess suppresses this method's own "Attempt N completed successfully"
+    // auto-logging (below) when the caller is ReprocessAsync, which always writes its own
+    // "Reprocess Migration" entry (with the user's actual remarks) right after this returns -
+    // without the flag, a Reprocess click would log two separate "Reprocess Migration" entries for
+    // the same action.
+    private async Task ProcessMigrationGroupAsync(IReadOnlyList<(MigrationRecord Record, decimal TitleSeq)> trackedGroup, bool isExplicitReprocess, CancellationToken cancellationToken)
     {
+        // Documents representative: lowest Id in the group. Every member's own Documents are
+        // guaranteed-identical copies (client-confirmed, 2026-12-04: "there is no change in
+        // documents" regardless of which Title Sequence) - the same "one representative,
+        // guaranteed-identical copies" invariant ManualValidationService's own
+        // BuildCombinedDocuments/PartitionIntoProcessingInstances already rely on for Manual
+        // Validation's consolidated Supporting Documents display.
+        var representative = trackedGroup.OrderBy(x => x.Record.Id).First().Record;
+
         try
         {
-            // tracked.Documents is the sole source of truth for this record's supporting
-            // documents - one row per document, created (Status = Pending) the moment this record
-            // entered Migration Monitoring (see ManualValidationService.MarkReadyForMigrationAsync),
-            // no longer re-parsed from JSON on every attempt. This is also what makes a Document Type correction
+            // representative.Documents is the sole source of truth for the group's shared
+            // supporting documents - one row per document per member, created (Status = Pending)
+            // the moment each record entered Migration Monitoring (see
+            // ManualValidationService.MarkReadyForMigrationAsync), no longer re-parsed from JSON on
+            // every attempt. This is also what makes a Document Type correction
             // (ApplyRealDocumentCorrectionsAsync, which sets CodeLookupId/DocumentName/
             // SourceImagePath directly on these same rows) actually take effect on the next
             // attempt, and what makes "update the existing row, never insert a new one" automatic
             // below - the row being updated IS the row that was submitted.
-            var documents = tracked.Documents.OrderBy(d => d.Id).ToList();
-
+            //
             // Changed 2026-12-01: a document still classified "Others" (CodeLookupId == null) is
             // now submitted to the SD Auto Conversion API too, same as any classified document -
             // sent with DocumentId = d.DocumentName (the literal "OTHERS" marker, same value this
@@ -548,36 +715,58 @@ public class MigrationService : IMigrationService
             // still Pending (never attempted) or Failed (missing/unrecognized last time), not ones
             // that already succeeded. On the very first attempt this is a no-op (every document
             // starts at Status = Pending, per ManualValidationService.MarkReadyForMigrationAsync).
-            var documentsToSubmit = documents
+            var documentsToSubmit = representative.Documents
+                .OrderBy(d => d.Id)
                 .Where(d => d.Status is MigrationDocumentStatus.Pending or MigrationDocumentStatus.Failed)
                 .ToList();
 
             if (documentsToSubmit.Count == 0)
             {
                 // Nothing left eligible to resubmit (every document already resolved from a prior
-                // attempt) - defensive only, since InitiateMigrationAsync/ReprocessAsync both
-                // already reject a record with zero documents before reaching here, and Reprocess
-                // itself is only reachable while something is still Pending/Failed. No API call to
-                // make here; just leave every document exactly as it already is.
-                tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
-                tracked.ProcessingCompletedAt = DateTime.UtcNow;
-                tracked.MigratedToRdName = tracked.RdName;
-                tracked.TargetSystemActivationStatus = "Activated";
-                tracked.TitleTargetSystemValidation = await ComputeTitleTargetSystemValidationAsync(tracked, cancellationToken);
+                // attempt) - defensive only, since InitiateMigrationAsync/InitiateMigrationGroupAsync/
+                // ReprocessAsync all already reject a record with zero documents before reaching
+                // here, and Reprocess itself is only reachable while something is still
+                // Pending/Failed. No API call to make here; just leave every document exactly as
+                // it already is, for every group member.
+                var finalizedAt = DateTime.UtcNow;
+                foreach (var (tracked, _) in trackedGroup)
+                {
+                    tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
+                    tracked.ProcessingCompletedAt = finalizedAt;
+                    tracked.MigratedToRdName = tracked.RdName;
+                    tracked.TargetSystemActivationStatus = "Activated";
+                    // No fresh API response exists in this no-call branch to read a per-title
+                    // status from (see MapTitleTargetSystemValidation, used in the branch below
+                    // that actually calls the API) - falls back to DCT's own migration-history
+                    // check instead, same idea the old pre-2026-12-04 logic used for every branch.
+                    tracked.TitleTargetSystemValidation = await ComputeTitleTargetSystemValidationAsync(tracked, cancellationToken);
+                }
+
                 await _context.SaveChangesAsync(cancellationToken);
-                await RecalculateSupportingDocumentStatusAsync(tracked.Id, cancellationToken);
-                await MarkManualValidationRequestMigratedIfCompleteAsync(tracked.RequestNumber, cancellationToken);
+                foreach (var (tracked, _) in trackedGroup)
+                {
+                    await RecalculateSupportingDocumentStatusAsync(tracked.Id, cancellationToken);
+                }
+
+                foreach (var requestNumber in trackedGroup.Select(x => x.Record.RequestNumber).Distinct())
+                {
+                    await MarkManualValidationRequestMigratedIfCompleteAsync(requestNumber, cancellationToken);
+                }
+
                 return;
             }
 
             var request = new SdAutoConversionRequest
             {
-                RdCode = tracked.RdCode,
-                TitleSeq = titleSeq,
+                RdCode = representative.RdCode,
+                // One entry per group member (client-confirmed request shape, 2026-12-04) - a
+                // group of 1 (InitiateMigrationAsync's own call site) sends a single-item array,
+                // identical to the pre-grouping behavior.
+                TitleSeq = trackedGroup.Select(x => x.TitleSeq).ToList(),
                 // RangeEntryNumber (corrected 2026-11-27), not EntryNumbersCsv - the latter is the
                 // preserved, display-only original Entry Number CSV and must never reach the
                 // external API.
-                EntryNumber = tracked.RangeEntryNumber ?? string.Empty,
+                EntryNumber = representative.RangeEntryNumber ?? string.Empty,
                 SupportingDocuments = documentsToSubmit
                     .Select(d => new SdAutoConversionDocumentRequest
                     {
@@ -589,16 +778,23 @@ public class MigrationService : IMigrationService
 
             var result = await _sdAutoConversionClient.CreateSdConversionAsync(request, cancellationToken);
             var now = DateTime.UtcNow;
-            tracked.ApiResponseJson = result.RawResponseJson;
-            tracked.ApiResponseAt = now;
+            foreach (var (tracked, _) in trackedGroup)
+            {
+                tracked.ApiResponseJson = result.RawResponseJson;
+                tracked.ApiResponseAt = now;
+            }
 
             if (!result.IsSuccess || result.Response is null)
             {
                 // Section 5.5: never overwrite Document_Json with an empty/invalid response -
                 // leave it exactly as it was.
-                tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
-                tracked.LastFailureReason = Truncate(result.ErrorMessage ?? "The SD Auto Conversion service returned an unexpected empty response.", 500);
-                tracked.TargetSystemActivationStatus = "Not Activated";
+                foreach (var (tracked, _) in trackedGroup)
+                {
+                    tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
+                    tracked.LastFailureReason = Truncate(result.ErrorMessage ?? "The SD Auto Conversion service returned an unexpected empty response.", 500);
+                    tracked.TargetSystemActivationStatus = "Not Activated";
+                }
+
                 await _context.SaveChangesAsync(cancellationToken);
                 return;
             }
@@ -606,29 +802,28 @@ public class MigrationService : IMigrationService
             // Entry Record Target System Validation (spec: "Display Target System Validation Based
             // on Business Rules and Migration API Response") - comes from this same successful
             // response, regardless of whether every submitted document ends up recognized below,
-            // so it's set unconditionally here rather than only on a fully-Completed outcome.
-            // Associated Title Target System Validation is NOT set from titleStatus (client-
-            // confirmed 2026-11-28: it always just reports success/association generically, it
-            // doesn't reliably distinguish "already associated" from "first time") - it's computed
-            // from DCT's own migration history instead, only once the outcome below is actually
-            // Completed (see ComputeTitleTargetSystemValidationAsync at both success branches).
-            tracked.TargetSystemValidation = MapEntryTargetSystemValidation(result.Response.EntryStatus);
+            // so it's set unconditionally here rather than only on a fully-Completed outcome. Same
+            // value for every group member, since they share one Entry Number and one response.
+            var entryTargetSystemValidation = MapEntryTargetSystemValidation(result.Response.EntryStatus);
+            foreach (var (tracked, _) in trackedGroup)
+            {
+                tracked.TargetSystemValidation = entryTargetSystemValidation;
+            }
 
             // Positional correlation - same rationale as the former SystemMigrationService
             // .ProcessOneAsync (the API's documentId/sequence are not reliable per-item keys; see
             // that history for the confirmed real-world example). documentsToSubmit[i] <->
-            // request.SupportingDocuments[i] <-> images[i], same order as submitted - the row
-            // being updated IS the row that was submitted, so there is no separate "existing row"
-            // lookup needed anymore.
+            // request.SupportingDocuments[i] <-> images[i], same order as submitted. Decided once
+            // here (against the representative's own documents, since every member's copy is
+            // guaranteed identical), then applied to every member's own rows in the per-member pass
+            // below - this is also what makes the group's shared recognizedCount/
+            // missingOrUnrecognized/ProcessingStatus outcome identical across every member.
             var images = result.Response.Images;
             var recognizedCount = 0;
-            var insertedCount = 0;
-            var duplicateCount = 0;
             var missingOrUnrecognized = new List<string>();
 
             for (var i = 0; i < documentsToSubmit.Count; i++)
             {
-                var document = documentsToSubmit[i];
                 var submitted = request.SupportingDocuments[i];
                 var image = i < images.Count ? images[i] : null;
 
@@ -642,48 +837,71 @@ public class MigrationService : IMigrationService
                 if (image is not null && string.Equals(image.Status, "N/A", StringComparison.OrdinalIgnoreCase))
                 {
                     recognizedCount++;
-                    UpsertNotApplicableDocument(document, image);
                     continue;
                 }
 
                 if (image is null || (image.Status != "Inserted" && image.Status != "Duplicate SD"))
                 {
                     missingOrUnrecognized.Add(submitted.DocumentId);
-                    var reason = image is null
-                        ? "This document was not returned by the SD Auto Conversion API response."
-                        : $"The SD Auto Conversion API returned an unrecognized status '{image.Status}' for this document.";
-                    UpsertFailedMigrationDocument(document, reason);
                     continue;
                 }
 
                 recognizedCount++;
-                if (image.Status == "Duplicate SD")
-                {
-                    duplicateCount++;
-                }
-                else
-                {
-                    insertedCount++;
-                }
-
-                UpsertMigrationDocument(document, image);
             }
 
             // More response images than were submitted - a genuine "unmatched" case. Logged for
-            // investigation, never inserted (client requirement, 2026-11-12).
+            // investigation, never inserted (client requirement, 2026-11-12). Logged once for the
+            // group, not once per member.
             if (images.Count > documentsToSubmit.Count)
             {
                 for (var i = documentsToSubmit.Count; i < images.Count; i++)
                 {
                     _logger.LogWarning(
                         "InitiateMigration: MigrationRecords.Id {Id} - response contained an extra image at position {Position} (documentId {DocumentId}, sequence {Sequence}, fileName {FileName}) with no corresponding submitted document - ignored, not inserted.",
-                        tracked.Id, i, images[i].DocumentId, images[i].Sequence, images[i].FileName);
+                        representative.Id, i, images[i].DocumentId, images[i].Sequence, images[i].FileName);
                 }
             }
 
-            // Section 5.3: merge the API response into the same Document_Json column, preserving
-            // the original supporting-document information rather than overwriting it.
-            tracked.DocumentJson = MergeDocumentJsonWithApiResponse(tracked.DocumentJson, result.Response);
+            // Apply the same per-document outcome to every group member's own copy of these rows
+            // (each member keeps its own independently-tracked MigrationDocuments rows, even
+            // though their content is a guaranteed-identical copy - see the representative comment
+            // above).
+            foreach (var (tracked, _) in trackedGroup)
+            {
+                var memberDocumentsToSubmit = tracked.Documents
+                    .OrderBy(d => d.Id)
+                    .Where(d => d.Status is MigrationDocumentStatus.Pending or MigrationDocumentStatus.Failed)
+                    .ToList();
+
+                for (var i = 0; i < memberDocumentsToSubmit.Count; i++)
+                {
+                    var document = memberDocumentsToSubmit[i];
+                    var image = i < images.Count ? images[i] : null;
+
+                    if (image is not null && string.Equals(image.Status, "N/A", StringComparison.OrdinalIgnoreCase))
+                    {
+                        UpsertNotApplicableDocument(document, image);
+                        continue;
+                    }
+
+                    if (image is null || (image.Status != "Inserted" && image.Status != "Duplicate SD"))
+                    {
+                        var reason = image is null
+                            ? "This document was not returned by the SD Auto Conversion API response."
+                            : $"The SD Auto Conversion API returned an unrecognized status '{image.Status}' for this document.";
+                        UpsertFailedMigrationDocument(document, reason);
+                        continue;
+                    }
+
+                    UpsertMigrationDocument(document, image);
+                }
+
+                // Section 5.3: merge the API response into the same Document_Json column,
+                // preserving the original supporting-document information rather than overwriting
+                // it. Each member keeps its own DocumentJson column, now updated from the same
+                // shared response.
+                tracked.DocumentJson = MergeDocumentJsonWithApiResponse(tracked.DocumentJson, result.Response);
+            }
 
             // Changed 2026-12-01: the Entry/Title combination now shows "Migrated" as soon as AT
             // LEAST ONE submitted document succeeds, not only when every document succeeds - only
@@ -693,63 +911,99 @@ public class MigrationService : IMigrationService
             // comes from SdStatus == Failed (RecalculateSupportingDocumentStatusAsync below, set
             // whenever any document is Failed) rather than from this ProcessingStatus, specifically
             // so a document can still be retried after the record itself already reads "Migrated".
+            // recognizedCount/missingOrUnrecognized are shared (computed once above against the
+            // representative), so every member reaches the same ProcessingStatus/LastFailureReason
+            // - only TitleTargetSystemValidation genuinely differs per member below.
             if (recognizedCount > 0)
             {
-                tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
-                tracked.ProcessingCompletedAt = now;
-                tracked.MigratedToRdName = tracked.RdName;
-                tracked.TargetSystemActivationStatus = "Activated";
-                tracked.TitleTargetSystemValidation = await ComputeTitleTargetSystemValidationAsync(tracked, cancellationToken);
-                tracked.LastFailureReason = recognizedCount < documentsToSubmit.Count
-                    ? Truncate(
-                        $"{missingOrUnrecognized.Count} of {documentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
-                        500)
-                    : null;
+                foreach (var (tracked, titleSeq) in trackedGroup)
+                {
+                    tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
+                    tracked.ProcessingCompletedAt = now;
+                    tracked.MigratedToRdName = tracked.RdName;
+                    tracked.TargetSystemActivationStatus = "Activated";
+                    // Looked up per member by its own TitleSeq, not assumed to be TitleStatus[0] -
+                    // a group carries more than one entry here (client-confirmed, 2026-12-04).
+                    tracked.TitleTargetSystemValidation = MapTitleTargetSystemValidation(result.Response, titleSeq);
+                    tracked.LastFailureReason = recognizedCount < documentsToSubmit.Count
+                        ? Truncate(
+                            $"{missingOrUnrecognized.Count} of {documentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
+                            500)
+                        : null;
+                }
             }
             else
             {
-                tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
-                tracked.LastFailureReason = Truncate(
-                    $"{missingOrUnrecognized.Count} of {documentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
-                    500);
-                tracked.TargetSystemActivationStatus = "Not Activated";
+                foreach (var (tracked, _) in trackedGroup)
+                {
+                    tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
+                    tracked.LastFailureReason = Truncate(
+                        $"{missingOrUnrecognized.Count} of {documentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
+                        500);
+                    tracked.TargetSystemActivationStatus = "Not Activated";
+                }
             }
 
             await _context.SaveChangesAsync(cancellationToken);
-            await RecalculateSupportingDocumentStatusAsync(tracked.Id, cancellationToken);
-            if (tracked.ProcessingStatus == MigrationProcessingStatus.Completed)
+            foreach (var (tracked, _) in trackedGroup)
             {
-                await MarkManualValidationRequestMigratedIfCompleteAsync(tracked.RequestNumber, cancellationToken);
+                await RecalculateSupportingDocumentStatusAsync(tracked.Id, cancellationToken);
+            }
+
+            if (trackedGroup[0].Record.ProcessingStatus == MigrationProcessingStatus.Completed)
+            {
+                foreach (var requestNumber in trackedGroup.Select(x => x.Record.RequestNumber).Distinct())
+                {
+                    await MarkManualValidationRequestMigratedIfCompleteAsync(requestNumber, cancellationToken);
+                }
             }
 
             // Reprocess Migration (spec section 10.2) - re-clicking Initiate Migration on a record
             // that already failed at least once IS that reprocess attempt (for a RetryPending row
             // claimed via InitiateMigrationAsync), so it's logged under that name specifically when
             // this isn't the first attempt. Suppressed for ReprocessAsync's own explicit Reprocess
-            // action (for a Failed row), which writes its own RecordHistory entry separately.
-            if (!isExplicitReprocess && tracked.AttemptCount > 1 && tracked.ProcessingStatus == MigrationProcessingStatus.Completed)
+            // action (for a Failed row), which writes its own RecordHistory entry separately. One
+            // entry per group member (keeps today's "one row per MigrationRecords.Id" audit model).
+            if (!isExplicitReprocess)
             {
-                var reprocessDisplayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
-                _context.RecordHistory.Add(new RecordHistory
+                var loggedAny = false;
+                foreach (var (tracked, _) in trackedGroup)
                 {
-                    TableName = RecordHistoryTables.MigrationRecords,
-                    RecordId = tracked.Id,
-                    RefNo = tracked.RequestNumber,
-                    Action = "Reprocess Migration",
-                    Remarks = $"Attempt {tracked.AttemptCount} completed successfully.",
-                    ByUserId = _currentUserService.UserId,
-                    ByUsername = reprocessDisplayName ?? "system",
-                    CreatedAt = DateTime.UtcNow,
-                });
-                await _context.SaveChangesAsync(cancellationToken);
+                    if (tracked.AttemptCount > 1 && tracked.ProcessingStatus == MigrationProcessingStatus.Completed)
+                    {
+                        var reprocessDisplayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
+                        _context.RecordHistory.Add(new RecordHistory
+                        {
+                            TableName = RecordHistoryTables.MigrationRecords,
+                            RecordId = tracked.Id,
+                            RefNo = tracked.RequestNumber,
+                            Action = "Reprocess Migration",
+                            Remarks = $"Attempt {tracked.AttemptCount} completed successfully.",
+                            ByUserId = _currentUserService.UserId,
+                            ByUsername = reprocessDisplayName ?? "system",
+                            CreatedAt = DateTime.UtcNow,
+                        });
+                        loggedAny = true;
+                    }
+                }
+
+                if (loggedAny)
+                {
+                    await _context.SaveChangesAsync(cancellationToken);
+                }
             }
         }
         catch (Exception ex)
         {
-            // Never leave the record stuck in "Processing" forever.
-            tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
-            tracked.LastFailureReason = Truncate(ex.Message, 500);
-            tracked.TargetSystemActivationStatus = "Not Activated";
+            // Never leave a record stuck in "Processing" forever.
+            var message = Truncate(ex.Message, 500);
+            foreach (var (tracked, _) in trackedGroup)
+            {
+                tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
+                tracked.LastFailureReason = message;
+                tracked.TargetSystemActivationStatus = "Not Activated";
+            }
+
             await _context.SaveChangesAsync(cancellationToken);
         }
     }
@@ -851,9 +1105,10 @@ public class MigrationService : IMigrationService
             var request = new SdAutoConversionRequest
             {
                 RdCode = record.RdCode,
-                TitleSeq = titleSeq,
+                // One-element list - see ProcessMigrationGroupAsync's identical TitleSeq construction.
+                TitleSeq = new[] { titleSeq },
                 // RangeEntryNumber (corrected 2026-11-27), not EntryNumbersCsv - see
-                // ProcessMigrationAsync's identical request construction for why.
+                // ProcessMigrationGroupAsync's identical request construction for why.
                 EntryNumber = record.RangeEntryNumber ?? string.Empty,
                 SupportingDocuments = new List<SdAutoConversionDocumentRequest>
                 {
@@ -1025,29 +1280,52 @@ public class MigrationService : IMigrationService
             return;
         }
 
+        // Priority order per the client's written Supporting Document Status acceptance criteria
+        // (2026-12-04), highest to lowest - each condition's own exclusions (e.g. (c)/(d) both
+        // require zero N/A/Failed, not just "at least one of X") are checked explicitly rather than
+        // inferred, so a genuine three-way mix (e.g. Migrated + Duplicate SD + N/A together) falls
+        // through to (f) Mixed instead of being misread as (c) or (d).
+        var duplicateCount = documents.Count(s => s == MigrationDocumentStatus.DuplicateSd);
+        var notApplicableCount = documents.Count(s => s == MigrationDocumentStatus.NotApplicable);
+        var resolvedOrMigratedCount = documents.Count(s =>
+            s is MigrationDocumentStatus.Migrated or MigrationDocumentStatus.InsertedAsNew or MigrationDocumentStatus.ConfirmedDuplicate);
+
         SupportingDocumentStatus newStatus;
         if (documents.Any(s => s == MigrationDocumentStatus.Failed))
         {
+            // (a) Failed - highest priority, regardless of how everything else resolved.
             newStatus = SupportingDocumentStatus.Failed;
+        }
+        else if (duplicateCount == documents.Count)
+        {
+            // (b) All Supporting Documents are Duplicate SD - every document is a duplicate, none
+            // migrated/resolved/N-A.
+            newStatus = SupportingDocumentStatus.AllDuplicate;
+        }
+        else if (resolvedOrMigratedCount > 0 && duplicateCount > 0 && notApplicableCount == 0)
+        {
+            // (c) Supporting Documents Migrated with Duplicate SD - at least one migrated and at
+            // least one duplicate, no N/A (checked explicitly, not just "duplicate present").
+            newStatus = SupportingDocumentStatus.PartiallyDuplicate;
+        }
+        else if (resolvedOrMigratedCount > 0 && notApplicableCount > 0 && duplicateCount == 0)
+        {
+            // (d) Supporting Documents Migrated with N/A - at least one migrated and at least one
+            // N/A, no duplicate.
+            newStatus = SupportingDocumentStatus.MigratedWithNA;
+        }
+        else if (resolvedOrMigratedCount == documents.Count)
+        {
+            // (e) All Supporting Documents Migrated - every document migrated/resolved, no
+            // duplicate/N-A.
+            newStatus = SupportingDocumentStatus.AllMigrated;
         }
         else
         {
-            var duplicateCount = documents.Count(s => s == MigrationDocumentStatus.DuplicateSd);
-            var notApplicableCount = documents.Count(s => s == MigrationDocumentStatus.NotApplicable);
-            var resolvedOrMigratedCount = documents.Count(s =>
-                s is MigrationDocumentStatus.Migrated or MigrationDocumentStatus.InsertedAsNew or MigrationDocumentStatus.ConfirmedDuplicate);
-
-            // AllDuplicate requires every document to actually be a duplicate (client spec, item c:
-            // "ALL supporting document images... were identified as duplicates") - a Duplicate SD +
-            // N/A mix with nothing resolved doesn't qualify (notApplicableCount must be 0), and
-            // instead falls to the PartiallyMigrated catch-all (item g) below.
-            newStatus = duplicateCount > 0
-                ? (resolvedOrMigratedCount > 0
-                    ? SupportingDocumentStatus.PartiallyDuplicate
-                    : (notApplicableCount == 0 ? SupportingDocumentStatus.AllDuplicate : SupportingDocumentStatus.PartiallyMigrated))
-                : notApplicableCount > 0
-                    ? SupportingDocumentStatus.MigratedWithNA
-                    : SupportingDocumentStatus.AllMigrated;
+            // (f) Mixed Supporting Document Status - catch-all for any combination not satisfying
+            // (a)-(e) above (e.g. Migrated + Duplicate SD + N/A together, or every document N/A
+            // with nothing ever actually migrated).
+            newStatus = SupportingDocumentStatus.PartiallyMigrated;
         }
 
         var record = await _context.MigrationRecords.FirstAsync(r => r.Id == migrationId, cancellationToken);
@@ -1283,11 +1561,19 @@ public class MigrationService : IMigrationService
     // (client requirement, 2026-11-27), this is the ONLY way left to retry a RetryPending row (an
     // API-call-level failure - network/timeout/incomplete response - as opposed to Failed, reserved
     // for genuinely bad data: no supporting documents, an invalid Title Sequence) - without this,
-    // such a row would be stuck forever with no way to resubmit it. Claims it itself (same
-    // atomic-claim shape as InitiateMigrationAsync) and reuses the same ProcessMigrationAsync core.
-    // Only documents still Pending/Failed are resubmitted (see ProcessMigrationAsync's
-    // documentsToSubmit filter) - a document that already succeeded on a prior attempt
-    // (Migrated/DuplicateSd/etc.) is left untouched, not resent.
+    // such a row would be stuck forever with no way to resubmit it.
+    //
+    // Generalized 2026-12-04 (client-confirmed grouping): resubmits the WHOLE (RdCode,
+    // RangeEntryNumber) group together, not just the clicked id - every sibling Title currently
+    // eligible for Reprocess (same CanReprocess predicate the button's own visibility already
+    // uses) goes out in the same CreateSDConversion call this time, since that's what would happen
+    // for a fresh "Ready for Migration" dispatch too. A sibling that's already clean/Completed is
+    // left untouched, not resubmitted. A group of 1 (today's common case) behaves exactly as
+    // before. Claims the eligible group atomically (same atomic-claim shape as
+    // InitiateMigrationAsync/InitiateMigrationGroupAsync) and reuses the same
+    // ProcessMigrationGroupAsync core. Only documents still Pending/Failed are resubmitted (see
+    // ProcessMigrationGroupAsync's documentsToSubmit filter) - a document that already succeeded on
+    // a prior attempt (Migrated/DuplicateSd/etc.) is left untouched, not resent.
     public async Task<MigrationDetailDto> ReprocessAsync(int id, string remarks, CancellationToken cancellationToken = default)
     {
         // Mandatory (spec: Reprocess Failed Migration), but no minimum length - unlike Insert as
@@ -1299,32 +1585,40 @@ public class MigrationService : IMigrationService
         }
 
         var preCheck = await _context.MigrationRecords.AsNoTracking()
-            .Include(r => r.Documents)
             .FirstOrDefaultAsync(r => r.Id == id, cancellationToken)
             ?? throw new NotFoundException("Migration record", id);
+
+        // Every sibling sharing this record's own (RdCode, RangeEntryNumber) that's ALSO currently
+        // satisfying the Reprocess button's own visibility rule (Details.cshtml's canReprocess /
+        // MapToListItem's CanReprocess - also claims a Completed record whose SdStatus is Failed,
+        // changed 2026-12-01, now that partial document success already shows "Migrated" instead of
+        // waiting for every document to succeed).
+        var eligibleIds = await _context.MigrationRecords.AsNoTracking()
+            .Where(m => m.RdCode == preCheck.RdCode && m.RangeEntryNumber == preCheck.RangeEntryNumber
+                && (m.ProcessingStatus == MigrationProcessingStatus.Failed
+                    || m.ProcessingStatus == MigrationProcessingStatus.RetryPending
+                    || (m.ProcessingStatus == MigrationProcessingStatus.Completed && m.SdStatus == SupportingDocumentStatus.Failed)))
+            .Select(m => m.Id)
+            .ToListAsync(cancellationToken);
+
+        // The clicked record must itself be eligible - defensive only, since the query above
+        // already matches it whenever CanReprocess (the button's own visibility rule) is true,
+        // which is the only way this action is reachable.
+        if (!eligibleIds.Contains(id))
+        {
+            throw new ConflictException("This Entry Record is not currently in a Failed Migration status, or is already being processed.");
+        }
 
         // Captured before the claim below clears LastFailureReason - spec: "keep old message in
         // Log" when a Reprocess attempt fails again, so the previous failure reason isn't silently
         // discarded, only the live Reason for Failing column is overwritten with the latest one.
-        var previousFailureReason = preCheck.LastFailureReason;
-
-        if (preCheck.Documents.Count == 0)
-        {
-            throw new BusinessValidationException("No supporting documents found for this Entry Record.");
-        }
-
-        if (!decimal.TryParse(preCheck.TitleSequence, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var titleSeq))
-        {
-            throw new BusinessValidationException("Title Sequence is missing or invalid for this Entry Record.");
-        }
+        var previousFailureReasonById = await _context.MigrationRecords.AsNoTracking()
+            .Where(m => eligibleIds.Contains(m.Id))
+            .ToDictionaryAsync(m => m.Id, m => m.LastFailureReason, cancellationToken);
 
         var claimedAt = DateTime.UtcNow;
         var claimed = await _context.MigrationRecords
-            // Also claims a Completed record whose SdStatus is Failed (changed 2026-12-01) -
-            // matches the Reprocess button's own visibility rule (Details.cshtml's canReprocess /
-            // MapToListItem's CanReprocess) now that partial document success already shows
-            // "Migrated" instead of waiting for every document to succeed.
-            .Where(m => m.Id == id && (m.ProcessingStatus == MigrationProcessingStatus.Failed
+            .Where(m => eligibleIds.Contains(m.Id) && (m.ProcessingStatus == MigrationProcessingStatus.Failed
                 || m.ProcessingStatus == MigrationProcessingStatus.RetryPending
                 || (m.ProcessingStatus == MigrationProcessingStatus.Completed && m.SdStatus == SupportingDocumentStatus.Failed)))
             .ExecuteUpdateAsync(s => s
@@ -1340,39 +1634,78 @@ public class MigrationService : IMigrationService
             throw new ConflictException("This Entry Record is not currently in a Failed Migration status, or is already being processed.");
         }
 
-        var tracked = await _context.MigrationRecords
+        var trackedRecords = await _context.MigrationRecords
             .Include(r => r.Documents)
-            .FirstAsync(r => r.Id == id, cancellationToken);
+            .Where(m => eligibleIds.Contains(m.Id) && m.ProcessingStatus == MigrationProcessingStatus.Processing && m.ProcessingStartedAt == claimedAt)
+            .ToListAsync(cancellationToken);
 
-        await ProcessMigrationAsync(tracked, titleSeq, isExplicitReprocess: true, cancellationToken);
+        var trackedGroup = new List<(MigrationRecord Record, decimal TitleSeq)>();
+        foreach (var tracked in trackedRecords)
+        {
+            if (tracked.Documents.Count == 0)
+            {
+                tracked.ProcessingStatus = MigrationProcessingStatus.Failed;
+                tracked.LastFailureReason = "No supporting documents found for this Entry Record.";
+                continue;
+            }
 
-        var record = await _context.MigrationRecords.AsNoTracking()
-            .FirstOrDefaultAsync(r => r.Id == id, cancellationToken)
-            ?? throw new NotFoundException("Migration record", id);
+            if (!decimal.TryParse(tracked.TitleSequence, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var memberTitleSeq))
+            {
+                tracked.ProcessingStatus = MigrationProcessingStatus.Failed;
+                tracked.LastFailureReason = "Title Sequence is missing or invalid for this Entry Record.";
+                continue;
+            }
+
+            trackedGroup.Add((tracked, memberTitleSeq));
+        }
+
+        if (trackedGroup.Count != trackedRecords.Count)
+        {
+            await _context.SaveChangesAsync(cancellationToken);
+        }
+
+        if (trackedGroup.Count > 0)
+        {
+            await ProcessMigrationGroupAsync(trackedGroup, isExplicitReprocess: true, cancellationToken);
+        }
+
+        var claimedIds = trackedRecords.Select(t => t.Id).ToList();
+        var updatedRecords = await _context.MigrationRecords.AsNoTracking()
+            .Where(m => claimedIds.Contains(m.Id))
+            .ToListAsync(cancellationToken);
 
         var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
-        _context.RecordHistory.Add(new RecordHistory
+        foreach (var record in updatedRecords)
         {
-            TableName = RecordHistoryTables.MigrationRecords,
-            RecordId = id,
-            RefNo = record.RequestNumber,
-            Action = "Reprocess Migration",
-            // Checks SdStatus, not just ProcessingStatus == Completed (changed 2026-12-01) - a
-            // reprocess attempt that resubmitted 2 still-failed documents and only fixed 1 of them
-            // now leaves the record at ProcessingStatus = Completed (partial success already shows
-            // "Migrated"), but SdStatus stays Failed for the one that's still broken - that attempt
-            // did NOT fully complete, so it must still log the "did not complete" outcome (spec:
-            // "record the failed reprocessing attempt in Action History"), not a clean success line.
-            Remarks = record.ProcessingStatus == MigrationProcessingStatus.Completed && record.SdStatus != SupportingDocumentStatus.Failed
-                ? trimmedRemarks
-                : Truncate($"{trimmedRemarks} | Outcome: Reprocess attempt did not complete. Previous failure reason: {(string.IsNullOrWhiteSpace(previousFailureReason) ? "(none)" : previousFailureReason)} | Latest failure reason: {record.LastFailureReason}", 500),
-            ByUserId = _currentUserService.UserId,
-            ByUsername = displayName ?? "system",
-            CreatedAt = DateTime.UtcNow,
-        });
+            var previousFailureReason = previousFailureReasonById.GetValueOrDefault(record.Id);
+            _context.RecordHistory.Add(new RecordHistory
+            {
+                TableName = RecordHistoryTables.MigrationRecords,
+                RecordId = record.Id,
+                RefNo = record.RequestNumber,
+                Action = "Reprocess Migration",
+                // Checks SdStatus, not just ProcessingStatus == Completed (changed 2026-12-01) - a
+                // reprocess attempt that resubmitted 2 still-failed documents and only fixed 1 of them
+                // now leaves the record at ProcessingStatus = Completed (partial success already shows
+                // "Migrated"), but SdStatus stays Failed for the one that's still broken - that attempt
+                // did NOT fully complete, so it must still log the "did not complete" outcome (spec:
+                // "record the failed reprocessing attempt in Action History"), not a clean success line.
+                Remarks = record.ProcessingStatus == MigrationProcessingStatus.Completed && record.SdStatus != SupportingDocumentStatus.Failed
+                    ? trimmedRemarks
+                    : Truncate($"{trimmedRemarks} | Outcome: Reprocess attempt did not complete. Previous failure reason: {(string.IsNullOrWhiteSpace(previousFailureReason) ? "(none)" : previousFailureReason)} | Latest failure reason: {record.LastFailureReason}", 500),
+                ByUserId = _currentUserService.UserId,
+                ByUsername = displayName ?? "system",
+                CreatedAt = DateTime.UtcNow,
+            });
+        }
+
         await _context.SaveChangesAsync(cancellationToken);
 
-        await RecalculateSupportingDocumentStatusAsync(id, cancellationToken);
+        foreach (var record in updatedRecords)
+        {
+            await RecalculateSupportingDocumentStatusAsync(record.Id, cancellationToken);
+        }
+
         return await GetByIdAsync(id, cancellationToken);
     }
 
@@ -1449,7 +1782,7 @@ public class MigrationService : IMigrationService
             // Added 2026-12-01 - fixes a pre-existing bug: this correction never used to touch
             // Status, so a document left at NotApplicable (the API's "N/A" response for an
             // Others document) stayed NotApplicable forever even after being given a real type -
-            // ProcessMigrationAsync's own documentsToSubmit filter only ever includes Pending/
+            // ProcessMigrationGroupAsync's own documentsToSubmit filter only ever includes Pending/
             // Failed, so it was silently never resubmitted. Resetting to Pending here (unless it
             // already migrated successfully, which a correction can't even reach per the
             // CodeLookupId-is-null guard above) makes that same existing filter correctly pick it
@@ -1665,16 +1998,16 @@ public class MigrationService : IMigrationService
             ? "Existing"
             : _configuration["TargetSystemValidation:EntryNewValue"] ?? "Not Existing";
 
-    // Associated Title-level Target System Validation (spec section 2). Client-confirmed rule,
-    // 2026-11-28: the external API's own titleStatus always just reports success/association
-    // generically for a completed migration - it does NOT reliably distinguish "already
-    // associated before" from "associated for the first time" ("status will always be associated
-    // for all successful migration"). So this is determined entirely from DCT's own migration
-    // history instead, never from titleStatus's wording: Titles are only ever linked to an Entry
-    // (PEB) through DCT's own migration process, so if this same Title (RdCode + TitleSequence)
-    // already has another MigrationRecord that reached Completed, it was associated before -
-    // otherwise this is its first successful association. Only called once an outcome is actually
-    // Completed (both call sites in ProcessMigrationAsync).
+    // Associated Title-level Target System Validation (spec section 2) - DCT's own migration-
+    // history fallback, used ONLY when ProcessMigrationGroupAsync's "nothing left eligible to
+    // resubmit" branch finalizes a record without making a fresh API call (so there's no response
+    // to read a per-title status from). Every branch that DOES make a live call instead reads the
+    // outcome straight from the response - see MapTitleTargetSystemValidation below. Before
+    // 2026-12-04 this was the only mechanism, for every branch: the external API's old singular
+    // titleStatus field was client-confirmed (2026-11-28) to always just report success/
+    // association generically, never reliably distinguishing "already associated before" from
+    // "associated for the first time" - that limitation no longer applies to the new per-title
+    // TitleStatus list, which is why this fallback is now this narrow.
     private async Task<string> ComputeTitleTargetSystemValidationAsync(MigrationRecord tracked, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(tracked.TitleSequence))
@@ -1695,6 +2028,27 @@ public class MigrationService : IMigrationService
         return previouslyMigrated
             ? _configuration["TargetSystemValidation:ExistingTitleValue"] ?? "Already Associated"
             : _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
+    }
+
+    // Associated Title-level Target System Validation, read directly from this same call's own
+    // response (client-confirmed 2026-12-04 - see SdAutoConversionResponseDto.TitleStatus).
+    // Matched by TitleSeq rather than assumed to be response.TitleStatus[0], since a future
+    // grouped-by-RangeEntryNumber call will carry more than one entry here. Falls back to the same
+    // default a brand-new title gets (TargetSystemValidation:TitleNewValue) if this record's own
+    // TitleSeq is unexpectedly missing from the list - logged, since every submitted TitleSeq
+    // should have its own entry in a well-formed response.
+    private string MapTitleTargetSystemValidation(SdAutoConversionResponseDto response, decimal titleSeq)
+    {
+        var match = response.TitleStatus.FirstOrDefault(t => t.TitleSeq == titleSeq);
+        if (!string.IsNullOrWhiteSpace(match?.Status))
+        {
+            return match.Status;
+        }
+
+        _logger.LogWarning(
+            "CreateSDConversion response did not include a TitleStatus entry for TitleSeq {TitleSeq} - defaulting to a first-time association.",
+            titleSeq);
+        return _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
     }
 
     // FileName is saved as whatever the SD Auto Conversion API itself returned for this image, not

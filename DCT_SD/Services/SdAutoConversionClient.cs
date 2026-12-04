@@ -32,9 +32,20 @@ public class SdAutoConversionClient : ISdAutoConversionClient
         using var content = new MultipartFormDataContent
         {
             { new StringContent(request.RdCode), "RDCode" },
-            { new StringContent(request.TitleSeq.ToString(System.Globalization.CultureInfo.InvariantCulture)), "TitleSeq" },
             { new StringContent(request.EntryNumber), "EntryNumber" },
         };
+
+        // TitleSeq is now a list (client-confirmed request shape, 2026-12-04: one CreateSDConversion
+        // call can carry multiple Title Sequences for the same Entry Number). Encoded the same
+        // indexed-bracket way as SupportingDocuments[i] below, since that's the one array shape
+        // already confirmed working against this exact endpoint - NOT yet explicitly confirmed by
+        // the client for TitleSeq itself. If the real service rejects this (400/415) or silently
+        // only picks up TitleSeq[0], the first thing to check is whether it instead expects
+        // repeated same-name "TitleSeq" fields (TitleSeq=12345&TitleSeq=99999).
+        for (var i = 0; i < request.TitleSeq.Count; i++)
+        {
+            content.Add(new StringContent(request.TitleSeq[i].ToString(System.Globalization.CultureInfo.InvariantCulture)), $"TitleSeq[{i}]");
+        }
 
         var openedStreams = new List<Stream>();
         try
