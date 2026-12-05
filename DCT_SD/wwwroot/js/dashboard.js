@@ -11,7 +11,10 @@
     var select = document.getElementById('dashboardRdCodeSelect');
     var host = document.getElementById('dashboardRdCodeComboboxHost');
     if (select && host && window.DctSearchableCombobox) {
-      host.appendChild(window.DctSearchableCombobox.create(select, { placeholder: 'Search RD Code', minWidth: '220px', maxWidth: '260px' }));
+      // allowFreeText (spec, 2026-12-05): an entered RD Code that matches nothing configured must
+      // still be submitted as typed, so the table can show "No records found" - see
+      // searchable-combobox.js's own comment on this option.
+      host.appendChild(window.DctSearchableCombobox.create(select, { placeholder: 'Search RD Code', minWidth: '220px', maxWidth: '260px', allowFreeText: true }));
       host.appendChild(select);
     }
 

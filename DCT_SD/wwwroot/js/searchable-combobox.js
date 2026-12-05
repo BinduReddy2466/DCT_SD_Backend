@@ -32,7 +32,10 @@
     var currentMatches = [];
 
     function options() {
-      return Array.prototype.slice.call(select.options).filter(function (o) { return o.value; });
+      // Excludes the synthetic free-text option (allowFreeText) committed below - that one is
+      // never a real configured choice, so it must never show up as a suggestion/match for a
+      // LATER search.
+      return Array.prototype.slice.call(select.options).filter(function (o) { return o.value && !o.hasAttribute('data-combobox-freetext'); });
     }
 
     // data-display (optional) is what the input itself shows once a value is committed/loaded -
@@ -136,10 +139,51 @@
     });
 
     // Leaving the field without picking an option never counts as a selection - snap the visible
-    // text back to whatever is actually selected, exactly like a native <select>.
+    // text back to whatever is actually selected, exactly like a native <select>. opts.allowFreeText
+    // (Dashboard RD Code filter only, 2026-12-05 spec review: "When the entered RD Code does not
+    // match any configured RD Code, the system shall display 'No records found.'") opts out of that
+    // snap-back instead: typed text matching a configured code (by value, case-insensitive) still
+    // resolves to that option's canonical value/display, but anything else is committed to the
+    // underlying <select> AS TYPED, so the page's own exact-match filter genuinely receives an
+    // unmatched code and can render its own "No records found" - rather than the mismatch being
+    // silently discarded here before it ever reaches that filter.
     input.addEventListener('blur', function () {
       closeMenu();
-      input.value = textForValue(select.value);
+
+      if (!opts.allowFreeText) {
+        input.value = textForValue(select.value);
+        return;
+      }
+
+      var typed = input.value.trim();
+      if (!typed) {
+        select.value = '';
+        input.value = '';
+      } else {
+        var match = options().filter(function (o) {
+          return o.value.toLowerCase() === typed.toLowerCase();
+        })[0];
+        if (match) {
+          select.value = match.value;
+          input.value = match.getAttribute('data-display') || match.getAttribute('data-name') || match.textContent;
+        } else {
+          // A native <select> silently refuses any value that isn't one of its own <option>s
+          // (select.value just reverts to "" instead) - a real, if hidden, <option> has to exist
+          // for the typed text before assigning it, so the unmatched code actually reaches the
+          // server instead of silently becoming blank.
+          var freeTextOption = select.querySelector('option[data-combobox-freetext]');
+          if (!freeTextOption) {
+            freeTextOption = document.createElement('option');
+            freeTextOption.setAttribute('data-combobox-freetext', '');
+            select.appendChild(freeTextOption);
+          }
+          freeTextOption.value = typed;
+          freeTextOption.textContent = typed;
+          select.value = typed;
+        }
+      }
+
+      select.dispatchEvent(new Event('change', { bubbles: true }));
     });
 
     input.value = textForValue(select.value);

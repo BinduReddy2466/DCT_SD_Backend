@@ -1255,10 +1255,14 @@ public class MigrationService : IMigrationService
         }
 
         document.PerformedByUserId = _currentUserService.UserId;
-        document.PerformedByUsername = _currentUserService.Username;
         document.ActionDate = DateTime.UtcNow;
 
+        // "Performed By" (Associated Title Records' own document detail pane, spec, 2026-12-05):
+        // FirstName_LastName, the same display name Action History's own ByUsername already shows
+        // (GetDisplayNameAsync), not the raw login username/email - falls back to that raw username
+        // only if the user's name can't be resolved (e.g. the account was since deleted).
         var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
+        document.PerformedByUsername = displayName ?? _currentUserService.Username;
         var affectedRecordIds = new HashSet<int> { migrationId };
         _context.RecordHistory.Add(new RecordHistory
         {
@@ -1323,10 +1327,11 @@ public class MigrationService : IMigrationService
 
         document.Status = MigrationDocumentStatus.ConfirmedDuplicate;
         document.PerformedByUserId = _currentUserService.UserId;
-        document.PerformedByUsername = _currentUserService.Username;
         document.ActionDate = DateTime.UtcNow;
 
+        // "Performed By" - FirstName_LastName, same as InsertAsNewDocumentAsync's own comment above.
         var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
+        document.PerformedByUsername = displayName ?? _currentUserService.Username;
         var affectedRecordIds = new HashSet<int> { migrationId };
         _context.RecordHistory.Add(new RecordHistory
         {

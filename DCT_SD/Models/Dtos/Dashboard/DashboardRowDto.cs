@@ -3,13 +3,9 @@ namespace DCT_SD.Models.Dtos.Dashboard;
 // One statistical row for one RD + Record Type ("Folder" or "Images") on the Dashboard page.
 // A null value renders as "N/A" (the statistic doesn't apply to this Record Type).
 //
-// Activated is always 0 (Folder row) / null (Images row, N/A): MigrationRecord
-// .TargetSystemActivationStatus exists on the entity but is never written anywhere in this
-// codebase - unlike TargetSystemValidation/TitleTargetSystemValidation (Entry/Title-level) and
-// MigrationDocument.TargetSystemValidation (document-level), which are populated from the SD Auto
-// Conversion API response, there is no real "activated in PHILARIS-RD" signal to count yet, so
-// this stays 0 by the same explicit product decision already covering
-// WIP/FailedMigration/ConfirmedDuplicate below, rather than inventing a status or a schema change.
+// Activated (Folder row only, null/"N/A" for Images) is DashboardService's count of
+// MigrationRecords.TargetSystemActivationStatus == "Activated" - set once ProcessMigrationGroupAsync
+// confirms the Entry Record's data+images actually landed on PHILARIS-RD.
 public class DashboardRowDto
 {
     public string RdCode { get; set; } = string.Empty;

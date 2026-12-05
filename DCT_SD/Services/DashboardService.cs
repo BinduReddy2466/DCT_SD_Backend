@@ -1,4 +1,3 @@
-using System.Text.Json;
 using DCT_SD.Configuration;
 using DCT_SD.Models;
 using DCT_SD.Models.Dtos.Dashboard;
@@ -11,24 +10,22 @@ namespace DCT_SD.Services;
 // EmptyFolderRecords, FailedExtractionRecords, MigrationRecords/MigrationDocuments) into the
 // two-row-per-RD (Folder / Images) statistics table the Dashboard displays. No new tables or
 // columns - every count here is derived from data the app already tracks elsewhere.
-//
-// Activated has no existing data source anywhere in this app (MigrationRecord
-// .TargetSystemActivationStatus is never written anywhere in this codebase - same external-API
-// limitation as TargetSystemValidation elsewhere in this app) and is shown as 0 (Folder row) /
-// N/A (Images row) by explicit product decision, rather than inventing a status/table for it or
-// approximating it from unrelated data. WIP, Folder-level Failed Migration, and Images-level
-// Failed Migration/Confirmed Duplicate DO have real sources (MigrationRecords.ProcessingStatus,
-// MigrationDocuments.Status) and are wired below.
 public class DashboardService : IDashboardService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-
     private readonly ApplicationDbContext _context;
 
     public DashboardService(ApplicationDbContext context)
     {
         _context = context;
     }
+
+    // Physical-folder identity (client-confirmed, 2026-12-05): the same OcrExtractionRecordId the
+    // Folder row's own Fetched count already treats as "one folder" - a row with none (no linked
+    // OCR extraction) falls back to being its own singleton folder via its own Id, the same
+    // convention ManualValidationService.PartitionIntoProcessingInstances already uses for a
+    // missing OcrExtractionRecordId.
+    private static string FolderKey(int? ocrExtractionRecordId, int id) =>
+        ocrExtractionRecordId.HasValue ? $"ocr:{ocrExtractionRecordId.Value}" : $"self:{id}";
 
     public async Task<DashboardStatsDto> GetStatsAsync(string? rdCode, int pageNumber, int pageSize, CancellationToken cancellationToken = default)
     {
@@ -74,62 +71,86 @@ public class DashboardService : IDashboardService
         // ManualValidationStatus is a 3-way partition (every row is in exactly one) that lines
         // up with 3 dashboard columns: IncompleteExtraction -> "Incomplete Extraction",
         // TargetRdNotIdentified -> "Manual Validation" (still needs manual work before it can be
-        // readied), ReadyForMigration -> "Ready for Migration". Grouping by (RdCode, Status)
-        // keeps these mutually exclusive so Total never double-counts a folder.
-        var mvStatusCounts = await _context.ManualValidationRequests.AsNoTracking()
-            .Where(r => r.RdCode != null)
-            .GroupBy(r => new { RdCode = r.RdCode!, r.Status })
-            .Select(g => new { g.Key.RdCode, g.Key.Status, Count = g.Count() })
+        // readied), ReadyForMigration -> "Ready for Migration".
+        //
+        // MigratedAt == null (2026-12-05 Dashboard spec review): Status itself never changes once
+        // a folder reaches ReadyForMigration - MigratedAt is the only signal that a folder's
+        // migration has since actually completed (set by MigrationService once it finishes with
+        // it). Without this filter, every folder ever ready for migration would keep counting here
+        // forever, on top of whatever its real current Migrated/Failed Migration status is -
+        // ManualValidationService's own listing already filters on this same field for the same
+        // reason (BuildSearchQuery's base query), this mirrors that.
+        //
+        // Counted per DISTINCT PHYSICAL FOLDER (FolderKey above), not per ManualValidationRequest
+        // row (client-confirmed, 2026-12-05): a folder with multiple Titles must only count once
+        // per status, never once per Title. One folder CAN contribute to more than one status
+        // column if its Titles disagree - no priority order between statuses is applied
+        // (client-confirmed: do not invent one).
+        var mvRows = await _context.ManualValidationRequests.AsNoTracking()
+            .Where(r => r.RdCode != null && r.MigratedAt == null)
+            .Select(r => new { RdCode = r.RdCode!, r.Status, r.OcrExtractionRecordId, r.Id })
             .ToListAsync(cancellationToken);
 
-        // Folder-level WIP - keyed off MigrationRecords.ProcessingStatus == Processing, the same
-        // raw status Migration Monitoring's own "Migrating" bucket uses (MigrationService
-        // .ConsolidatedMigrationStatus) - no separate definition needed here.
-        var folderProcessingCounts = await _context.MigrationRecords.AsNoTracking()
-            .Where(r => r.ProcessingStatus == MigrationProcessingStatus.Processing)
-            .GroupBy(r => r.RdCode)
-            .Select(g => new { RdCode = g.Key, Count = g.Count() })
-            .ToListAsync(cancellationToken);
+        var mvStatusCounts = mvRows
+            .GroupBy(r => new { r.RdCode, r.Status })
+            .Select(g => new { g.Key.RdCode, g.Key.Status, Count = g.Select(r => FolderKey(r.OcrExtractionRecordId, r.Id)).Distinct().Count() })
+            .ToList();
 
-        // Folder-level Migrated/Failed Migration - bucketed via MigrationService
-        // .ConsolidatedMigrationStatus itself (made internal for exactly this, 2026-12-04 Dashboard
-        // spec review), not a second, independent definition - the review found the Dashboard's old
-        // counts (just SdStatus == AllMigrated, and just ProcessingStatus Failed/RetryPending) had
-        // already drifted from Migration Monitoring's own, more complete bucketing (which also
+        // Folder-level WIP/Migrated/Failed Migration/Activated - all bucketed per MigrationRecords
+        // row first (WIP: ProcessingStatus == Processing; Migrated/Failed Migration: via
+        // MigrationService.ConsolidatedMigrationStatus itself, made internal for exactly this,
+        // 2026-12-04 Dashboard spec review, not a second independent definition - it already
         // accounts for TargetSystemValidation == "Existing" -> N/A, PartiallyDuplicate/
         // MigratedWithNA/Mixed still counting as Migrated, and Completed-with-SdStatus-Failed
-        // counting as Failed Migration). ConsolidatedMigrationStatus isn't EF-translatable (it's a
-        // C# switch, not a SQL-able expression), so this projects only the 4 fields it reads rather
-        // than pulling full MigrationRecord entities, then buckets in memory.
-        var migrationStatusBuckets = await _context.MigrationRecords.AsNoTracking()
-            .Select(r => new { r.RdCode, r.ProcessingStatus, r.SdStatus, r.TargetSystemValidation, r.MigrationStatus })
+        // counting as Failed Migration; Activated: TargetSystemActivationStatus == "Activated",
+        // set once an entry record's data+images have actually landed on PHILARIS-RD - see
+        // ProcessMigrationGroupAsync), then counted per DISTINCT PHYSICAL FOLDER (FolderKey above),
+        // not per row (client-confirmed, 2026-12-05 - same reasoning as mvStatusCounts above: a
+        // folder with multiple Titles counts once per status it has at least one row in, never
+        // once per Title, and can contribute to more than one status column with no priority
+        // between them). ConsolidatedMigrationStatus isn't EF-translatable (it's a C# switch, not
+        // a SQL-able expression), so this projects only the fields it (and the other 3 buckets)
+        // read rather than pulling full MigrationRecord entities, then buckets in memory.
+        var rawMigrationRows = await _context.MigrationRecords.AsNoTracking()
+            .Select(r => new { r.RdCode, r.ProcessingStatus, r.SdStatus, r.TargetSystemValidation, r.MigrationStatus, r.TargetSystemActivationStatus, r.OcrExtractionRecordId, r.Id })
             .ToListAsync(cancellationToken);
+
+        var migrationStatusBuckets = rawMigrationRows
+            .Select(r => new { r.RdCode, r.ProcessingStatus, r.SdStatus, r.TargetSystemValidation, r.MigrationStatus, r.TargetSystemActivationStatus, FolderKey = FolderKey(r.OcrExtractionRecordId, r.Id) })
+            .ToList();
+
+        var folderProcessingCounts = migrationStatusBuckets
+            .Where(r => r.ProcessingStatus == MigrationProcessingStatus.Processing)
+            .GroupBy(r => r.RdCode)
+            .Select(g => new { RdCode = g.Key, Count = g.Select(r => r.FolderKey).Distinct().Count() })
+            .ToList();
 
         var migratedFolderCounts = migrationStatusBuckets
             .Where(r => MigrationService.ConsolidatedMigrationStatus(r.ProcessingStatus, r.SdStatus, r.TargetSystemValidation, r.MigrationStatus) == "Migrated")
             .GroupBy(r => r.RdCode)
-            .Select(g => new { RdCode = g.Key, Count = g.Count() })
+            .Select(g => new { RdCode = g.Key, Count = g.Select(r => r.FolderKey).Distinct().Count() })
             .ToList();
 
         var failedMigrationFolderCounts = migrationStatusBuckets
             .Where(r => MigrationService.ConsolidatedMigrationStatus(r.ProcessingStatus, r.SdStatus, r.TargetSystemValidation, r.MigrationStatus) == "Failed Migration")
             .GroupBy(r => r.RdCode)
-            .Select(g => new { RdCode = g.Key, Count = g.Count() })
+            .Select(g => new { RdCode = g.Key, Count = g.Select(r => r.FolderKey).Distinct().Count() })
+            .ToList();
+
+        var activatedFolderCounts = migrationStatusBuckets
+            .Where(r => r.TargetSystemActivationStatus == "Activated")
+            .GroupBy(r => r.RdCode)
+            .Select(g => new { RdCode = g.Key, Count = g.Select(r => r.FolderKey).Distinct().Count() })
             .ToList();
 
         // MigrationDocument (the "Images" entity) has no RdCode of its own - only reachable via
         // its parent MigrationRecord.RdCode - so this groups across the join rather than pulling
-        // every document into memory.
+        // every document into memory. Also the source for Images "N/A" below (Status ==
+        // NotApplicable) - see that field's own comment.
         var docStatusCounts = await _context.MigrationDocuments.AsNoTracking()
             .GroupBy(d => new { d.MigrationRecord.RdCode, d.Status })
             .Select(g => new { g.Key.RdCode, g.Key.Status, Count = g.Count() })
             .ToListAsync(cancellationToken);
-
-        // "Others" (excluded from migration) is only ever recorded per-document inside
-        // ManualValidationRequests.DocumentsJson - there's no SQL-queryable column for it, so
-        // this has to pull (RdCode, DocumentsJson) and count in-process. Selecting only these two
-        // columns (not full entities) keeps the pulled payload as small as this data model allows.
-        var othersCountsByRd = await CountOthersDocumentsByRdCodeAsync(cancellationToken);
 
         var allRows = new List<DashboardRowDto>();
         foreach (var rd in registryOffices)
@@ -147,6 +168,7 @@ public class DashboardService : IDashboardService
             var emptyFolders = emptyFolderCounts.GetValueOrDefault(rd.Code);
             var folderWip = folderProcessingCounts.FirstOrDefault(x => x.RdCode == rd.Code)?.Count ?? 0;
             var folderFailedMigration = failedMigrationFolderCounts.FirstOrDefault(x => x.RdCode == rd.Code)?.Count ?? 0;
+            var activatedFolders = activatedFolderCounts.FirstOrDefault(x => x.RdCode == rd.Code)?.Count ?? 0;
 
             allRows.Add(new DashboardRowDto
             {
@@ -165,11 +187,15 @@ public class DashboardService : IDashboardService
                 ConfirmedDuplicate = null,
                 Inserted = null,
                 NotApplicableOthers = null,
-                Activated = 0,
-                // Spec item (q): sum of every applicable Folder status, excluding Fetched (and
-                // excluding Activated, which has no real data source anywhere in this app and is
-                // always 0 - see DashboardRowDto's own comment - so adding it changes nothing, but
-                // it is NOT one of the Folder row's 8 applicable statuses per spec item 6 anyway).
+                Activated = activatedFolders,
+                // Spec item (q): sum of every applicable Folder status, excluding Fetched -
+                // Activated is excluded too (not one of the Folder row's 8 applicable statuses per
+                // spec item 6). Per-column distinct-folder counting (see FolderKey/mvStatusCounts/
+                // migrationStatusBuckets above) means a folder whose Titles disagree (e.g. one
+                // Migrated, another still WIP) is counted in BOTH of those columns - so this sum
+                // can exceed the true number of distinct folders for an RD whenever that happens;
+                // it is not a double-counting bug, it's the direct, client-confirmed consequence of
+                // never forcing a single folder into just one status bucket.
                 Total = folderWip + readyForMigration + manualValidation + incompleteExtraction + migratedFolders + folderFailedMigration + emptyFolders,
             });
 
@@ -183,7 +209,15 @@ public class DashboardService : IDashboardService
             var confirmedDuplicate = DocCount(MigrationDocumentStatus.ConfirmedDuplicate);
             var inserted = DocCount(MigrationDocumentStatus.InsertedAsNew);
             var imagesWip = DocCount(MigrationDocumentStatus.Pending);
-            var others = othersCountsByRd.GetValueOrDefault(rd.Code);
+            // "Others" (excluded from migration) - MigrationDocuments.Status == NotApplicable is
+            // the real signal now (set at creation for an Auto Migration document still
+            // classified "Others" - see ManualValidationService
+            // .CreateMigrationRecordsForOcrExtractionAsync - and reset back to Pending the moment
+            // it's corrected, so a resolved document stops counting here). Replaces the old
+            // ManualValidationRequests.DocumentsJson scan, which predated that feature and only
+            // ever reflected pre-migration classification, never whether the image was actually
+            // excluded from a migration attempt.
+            var others = DocCount(MigrationDocumentStatus.NotApplicable);
 
             allRows.Add(new DashboardRowDto
             {
@@ -239,30 +273,5 @@ public class DashboardService : IDashboardService
                 PageSize = safePageSize,
             },
         };
-    }
-
-    private async Task<Dictionary<string, int>> CountOthersDocumentsByRdCodeAsync(CancellationToken cancellationToken)
-    {
-        var rows = await _context.ManualValidationRequests.AsNoTracking()
-            .Where(r => r.RdCode != null && r.DocumentsJson != null)
-            .Select(r => new { RdCode = r.RdCode!, r.DocumentsJson })
-            .ToListAsync(cancellationToken);
-
-        var result = new Dictionary<string, int>();
-        foreach (var row in rows)
-        {
-            var items = JsonSerializer.Deserialize<List<DocumentJsonItem>>(row.DocumentsJson!, JsonOptions) ?? [];
-            var othersCount = items.Count(i => string.Equals(i.DocumentTypeCode, "OTHERS", StringComparison.OrdinalIgnoreCase));
-            if (othersCount == 0) continue;
-
-            result[row.RdCode] = result.GetValueOrDefault(row.RdCode) + othersCount;
-        }
-
-        return result;
-    }
-
-    private class DocumentJsonItem
-    {
-        public string? DocumentTypeCode { get; set; }
     }
 }
