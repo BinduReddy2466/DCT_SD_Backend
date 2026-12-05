@@ -3,6 +3,14 @@ namespace DCT_SD.Models.Dtos.Migrations;
 public class MigrationDocumentDto
 {
     public int Id { get; set; }
+
+    // The MigrationRecords row that actually owns this document (2026-12-04, Supporting Documents
+    // now aggregates every sibling sharing the same RdCode + RangeEntryNumber, same grouping as
+    // Associated Title Records - this document may belong to a different sibling than the one
+    // whose Details page is open). Every per-document action (view image, duplicate target image,
+    // Insert as New Image, Confirm Duplicate) must be sent against THIS id, not the page's own
+    // record id, so the update always lands on the document's real row.
+    public int MigrationRecordId { get; set; }
     public string DocumentName { get; set; } = string.Empty;
     public string FileName { get; set; } = string.Empty;
     public string Status { get; set; } = string.Empty;

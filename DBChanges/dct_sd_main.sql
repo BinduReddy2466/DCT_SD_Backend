@@ -406,6 +406,17 @@ BEGIN
         -- rewritten even after a correction). Display-only ("Range Entry Number" column/Details
         -- page, swapped with "Entry Number" which now shows RangeEntryNumber instead).
         EntryNumberRangeCsv           NVARCHAR(200) NULL,
+        -- Added 2026-12-05 (client-confirmed: a resubmission of the same RdCode/RangeEntryNumber/
+        -- Title Sequence combination with different documents must appear as its own separate
+        -- record in Migration Monitoring, not merged into - or hidden behind - an earlier
+        -- submission's row). Stamped with ONE new GUID per creation call (every row created
+        -- together in the same Manual Validation "Ready for Migration" click, or the same
+        -- CreateMigrationRecordsForOcrExtractionAsync call, shares the same value) and never
+        -- written again afterward - Reprocess/Insert as New Image/Confirm Duplicate all update an
+        -- existing row in place and must never change this column, so a retried/corrected row
+        -- never splits away from its own batch. NULL for rows created before this column existed -
+        -- those keep grouping by (RdCode, RangeEntryNumber) alone, same as today.
+        MigrationBatchId              UNIQUEIDENTIFIER NULL,
         CONSTRAINT PK_MigrationRecords PRIMARY KEY (Id),
         CONSTRAINT FK_MigrationRecords_01 FOREIGN KEY (OcrExtractionRecordId) REFERENCES dbo.OcrExtractionRecords (Id),
         CONSTRAINT CK_MigrationRecords_ApiResponseJson CHECK (ApiResponseJson IS NULL OR ISJSON(ApiResponseJson) = 1),
@@ -424,6 +435,12 @@ GO
 -- introduced - the CREATE TABLE above only runs on a brand-new database.
 IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.MigrationRecords') AND name = 'EntryNumberRangeCsv')
     ALTER TABLE dbo.MigrationRecords ADD EntryNumberRangeCsv NVARCHAR(200) NULL;
+GO
+
+-- Catches up a MigrationRecords table that already existed before MigrationBatchId was introduced -
+-- the CREATE TABLE above only runs on a brand-new database.
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.MigrationRecords') AND name = 'MigrationBatchId')
+    ALTER TABLE dbo.MigrationRecords ADD MigrationBatchId UNIQUEIDENTIFIER NULL;
 GO
 
 -- Corrected 2026-11-27: RangeEntryNumber is now the per-combination split Entry Number Range value
@@ -453,18 +470,13 @@ GO
 -- one Title Record).
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UK_MigrationRecords_01' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
     CREATE UNIQUE NONCLUSTERED INDEX UK_MigrationRecords_01 ON dbo.MigrationRecords (RequestNumber, RangeEntryNumber, TitleSequence);
--- Added 2026-12-01 (automated migration of successfully extracted OCR records): UK_MigrationRecords_01
--- alone cannot stop a cross-origin duplicate, since a Manual-Validation-origin row and an
--- automated-OCR-origin row for the SAME real-world combination carry two different RequestNumber
--- values (one per source table). This index (no RequestNumber) is the actual database-level
--- guarantee that (RdCode, RangeEntryNumber, TitleSequence) is never migrated twice regardless of
--- which path created it. IMPORTANT: if this CREATE fails on an existing database, first find and
--- resolve any pre-existing duplicate with:
---   SELECT RdCode, RangeEntryNumber, TitleSequence, COUNT(*) FROM dbo.MigrationRecords
---   WHERE RangeEntryNumber IS NOT NULL AND TitleSequence IS NOT NULL
---   GROUP BY RdCode, RangeEntryNumber, TitleSequence HAVING COUNT(*) > 1;
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UK_MigrationRecords_02' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
-    CREATE UNIQUE NONCLUSTERED INDEX UK_MigrationRecords_02 ON dbo.MigrationRecords (RdCode, RangeEntryNumber, TitleSequence);
+-- UK_MigrationRecords_02 (RdCode, RangeEntryNumber, TitleSequence) was added 2026-12-01 as a
+-- cross-origin duplicate guard, then REMOVED 2026-12-05 (client-confirmed): the same combination
+-- must now be allowed to be migrated again later with different documents (see MigrationBatchId
+-- above), which this unique index would otherwise block outright. Catches up a database that still
+-- has it from before this removal - the CREATE TABLE above never creates it on a brand-new database.
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UK_MigrationRecords_02' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
+    DROP INDEX UK_MigrationRecords_02 ON dbo.MigrationRecords;
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_01' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
     CREATE NONCLUSTERED INDEX IX_MigrationRecords_01 ON dbo.MigrationRecords (MigrationDate);
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_02' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
@@ -473,6 +485,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_03' A
     CREATE NONCLUSTERED INDEX IX_MigrationRecords_03 ON dbo.MigrationRecords (OcrExtractionRecordId);
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_04' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
     CREATE NONCLUSTERED INDEX IX_MigrationRecords_04 ON dbo.MigrationRecords (ProcessingStatus);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_05' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
+    CREATE NONCLUSTERED INDEX IX_MigrationRecords_05 ON dbo.MigrationRecords (RdCode, RangeEntryNumber, MigrationBatchId);
 GO
 
 /* =============================================================================
@@ -2146,7 +2160,8 @@ BEGIN
         TitleTargetSystemValidation NVARCHAR(100) NULL,
         Document_Json NVARCHAR(MAX) NULL,
         RangeEntryNumber NVARCHAR(MAX) NULL,
-        EntryNumberRangeCsv NVARCHAR(MAX) NULL
+        EntryNumberRangeCsv NVARCHAR(MAX) NULL,
+        MigrationBatchId UNIQUEIDENTIFIER NULL
     );
 END;
 GO
@@ -2161,6 +2176,12 @@ GO
 -- introduced - the CREATE TABLE above only runs on a brand-new database.
 IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.MigrationRecords_Log') AND name = 'EntryNumberRangeCsv')
     ALTER TABLE dbo.MigrationRecords_Log ADD EntryNumberRangeCsv NVARCHAR(MAX) NULL;
+GO
+
+-- Catches up a MigrationRecords_Log table that already existed before MigrationBatchId was
+-- introduced - the CREATE TABLE above only runs on a brand-new database.
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.MigrationRecords_Log') AND name = 'MigrationBatchId')
+    ALTER TABLE dbo.MigrationRecords_Log ADD MigrationBatchId UNIQUEIDENTIFIER NULL;
 GO
 
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_Log_01' AND object_id = OBJECT_ID('dbo.MigrationRecords_Log'))
@@ -2214,7 +2235,8 @@ BEGIN
         TitleTargetSystemValidation NVARCHAR(100) NULL,
         Document_Json NVARCHAR(MAX) NULL,
         RangeEntryNumber NVARCHAR(MAX) NULL,
-        EntryNumberRangeCsv NVARCHAR(MAX) NULL
+        EntryNumberRangeCsv NVARCHAR(MAX) NULL,
+        MigrationBatchId UNIQUEIDENTIFIER NULL
     );
 END;
 GO
@@ -2229,6 +2251,12 @@ GO
 -- introduced - the CREATE TABLE above only runs on a brand-new database.
 IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.MigrationRecords_Hist') AND name = 'EntryNumberRangeCsv')
     ALTER TABLE dbo.MigrationRecords_Hist ADD EntryNumberRangeCsv NVARCHAR(MAX) NULL;
+GO
+
+-- Catches up a MigrationRecords_Hist table that already existed before MigrationBatchId was
+-- introduced - the CREATE TABLE above only runs on a brand-new database.
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.MigrationRecords_Hist') AND name = 'MigrationBatchId')
+    ALTER TABLE dbo.MigrationRecords_Hist ADD MigrationBatchId UNIQUEIDENTIFIER NULL;
 GO
 
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_Hist_01' AND object_id = OBJECT_ID('dbo.MigrationRecords_Hist'))
@@ -2250,8 +2278,8 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv)
-    SELECT @UserId, @IPAddr, ''I'', i.Id, i.RequestNumber, i.OcrExtractionRecordId, i.MigrationDate, i.RdCode, i.RdName, i.EntryNumbersCsv, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.MigratedToRdName, i.MigrationStatus, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.TargetSystemActivationStatus, i.TitleTargetSystemValidation, i.Document_Json, i.RangeEntryNumber, i.EntryNumberRangeCsv FROM inserted i;
+    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
+    SELECT @UserId, @IPAddr, ''I'', i.Id, i.RequestNumber, i.OcrExtractionRecordId, i.MigrationDate, i.RdCode, i.RdName, i.EntryNumbersCsv, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.MigratedToRdName, i.MigrationStatus, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.TargetSystemActivationStatus, i.TitleTargetSystemValidation, i.Document_Json, i.RangeEntryNumber, i.EntryNumberRangeCsv, i.MigrationBatchId FROM inserted i;
 END
 ');
 GO
@@ -2264,14 +2292,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv)
-    SELECT @UserId, @IPAddr, ''U'', i.Id, i.RequestNumber, i.OcrExtractionRecordId, i.MigrationDate, i.RdCode, i.RdName, i.EntryNumbersCsv, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.MigratedToRdName, i.MigrationStatus, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.TargetSystemActivationStatus, i.TitleTargetSystemValidation, i.Document_Json, i.RangeEntryNumber, i.EntryNumberRangeCsv FROM inserted i;
+    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
+    SELECT @UserId, @IPAddr, ''U'', i.Id, i.RequestNumber, i.OcrExtractionRecordId, i.MigrationDate, i.RdCode, i.RdName, i.EntryNumbersCsv, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.MigratedToRdName, i.MigrationStatus, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.TargetSystemActivationStatus, i.TitleTargetSystemValidation, i.Document_Json, i.RangeEntryNumber, i.EntryNumberRangeCsv, i.MigrationBatchId FROM inserted i;
 
-    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv)
+    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
     SELECT @UserId, @IPAddr, LEFT(i.RequestNumber, 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            (SELECT i2.* FROM inserted i2 WHERE i2.Id = i.Id FOR JSON AUTO),
-           d.Id, d.RequestNumber, d.OcrExtractionRecordId, d.MigrationDate, d.RdCode, d.RdName, d.EntryNumbersCsv, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.MigratedToRdName, d.MigrationStatus, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.TargetSystemActivationStatus, d.TitleTargetSystemValidation, d.Document_Json, d.RangeEntryNumber, d.EntryNumberRangeCsv
+           d.Id, d.RequestNumber, d.OcrExtractionRecordId, d.MigrationDate, d.RdCode, d.RdName, d.EntryNumbersCsv, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.MigratedToRdName, d.MigrationStatus, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.TargetSystemActivationStatus, d.TitleTargetSystemValidation, d.Document_Json, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId
     FROM inserted i JOIN deleted d ON i.Id = d.Id;
 END
 ');
@@ -2285,14 +2313,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv)
-    SELECT @UserId, @IPAddr, ''D'', d.Id, d.RequestNumber, d.OcrExtractionRecordId, d.MigrationDate, d.RdCode, d.RdName, d.EntryNumbersCsv, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.MigratedToRdName, d.MigrationStatus, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.TargetSystemActivationStatus, d.TitleTargetSystemValidation, d.Document_Json, d.RangeEntryNumber, d.EntryNumberRangeCsv FROM deleted d;
+    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
+    SELECT @UserId, @IPAddr, ''D'', d.Id, d.RequestNumber, d.OcrExtractionRecordId, d.MigrationDate, d.RdCode, d.RdName, d.EntryNumbersCsv, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.MigratedToRdName, d.MigrationStatus, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.TargetSystemActivationStatus, d.TitleTargetSystemValidation, d.Document_Json, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId FROM deleted d;
 
-    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv)
+    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, RequestNumber, OcrExtractionRecordId, MigrationDate, RdCode, RdName, EntryNumbersCsv, Title, TitleType, [Plan], Block, Lot, TitleSequence, MigratedToRdName, MigrationStatus, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, ApiResponseJson, ApiResponseAt, TargetSystemValidation, TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
     SELECT @UserId, @IPAddr, LEFT(d.RequestNumber, 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            NULL,
-           d.Id, d.RequestNumber, d.OcrExtractionRecordId, d.MigrationDate, d.RdCode, d.RdName, d.EntryNumbersCsv, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.MigratedToRdName, d.MigrationStatus, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.TargetSystemActivationStatus, d.TitleTargetSystemValidation, d.Document_Json, d.RangeEntryNumber, d.EntryNumberRangeCsv
+           d.Id, d.RequestNumber, d.OcrExtractionRecordId, d.MigrationDate, d.RdCode, d.RdName, d.EntryNumbersCsv, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.MigratedToRdName, d.MigrationStatus, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.TargetSystemActivationStatus, d.TitleTargetSystemValidation, d.Document_Json, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId
     FROM deleted d;
 END
 ');

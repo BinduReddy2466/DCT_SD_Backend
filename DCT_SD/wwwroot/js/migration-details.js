@@ -277,7 +277,10 @@
     var duplicateTargetImageUrlBase = card.getAttribute('data-duplicate-target-image-url-base');
 
     function sourceImageUrl(doc) {
-      return documentImageUrlBase + (documentImageUrlBase.indexOf('?') === -1 ? '?' : '&') + 'documentId=' + doc.id;
+      // id must be the document's own real owning record (doc.migrationRecordId), not the page's
+      // own migrationId - Supporting Documents now pools in sibling records' documents too
+      // (2026-12-04), and DocumentImage validates documentId against its actual owner.
+      return documentImageUrlBase + (documentImageUrlBase.indexOf('?') === -1 ? '?' : '&') + 'id=' + doc.migrationRecordId + '&documentId=' + doc.id;
     }
 
     // For a Duplicate SD result, the SD Auto Conversion API's own response puts the existing
@@ -289,7 +292,8 @@
     // onerror listener wired up at the render() call site below, since none of that can be
     // determined client-side anymore once this is a real request instead of an inline data: URI.
     function duplicateTargetImageUrl(doc) {
-      return duplicateTargetImageUrlBase + (duplicateTargetImageUrlBase.indexOf('?') === -1 ? '?' : '&') + 'documentId=' + doc.id;
+      // Same reasoning as sourceImageUrl above - id must be doc.migrationRecordId.
+      return duplicateTargetImageUrlBase + (duplicateTargetImageUrlBase.indexOf('?') === -1 ? '?' : '&') + 'id=' + doc.migrationRecordId + '&documentId=' + doc.id;
     }
 
     var singleViewer = window.DctDocViewer.create(document.getElementById('migrationViewerSingle'));
@@ -323,8 +327,10 @@
       headerLeftEl.appendChild(staticBtn);
     }
 
-    function postDocumentAction(action, documentId, remarks) {
-      var body = new URLSearchParams({ id: migrationId, documentId: documentId, remarks: remarks, __RequestVerificationToken: token });
+    function postDocumentAction(action, doc, remarks) {
+      // id must be the document's own real owning record (doc.migrationRecordId), not the page's
+      // own migrationId - see sourceImageUrl's identical comment above (2026-12-04).
+      var body = new URLSearchParams({ id: doc.migrationRecordId, documentId: doc.id, remarks: remarks, __RequestVerificationToken: token });
       return fetch('/Migrations/' + action, { method: 'POST', body: body, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
         .then(function (r) {
           if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;
@@ -340,11 +346,17 @@
             renderDocumentList();
             render();
           }
+          // Close the modal on any real response from the server, success or failure (2026-12-05) -
+          // a failure here is a final outcome (e.g. the API rejected it, or the file couldn't be
+          // renamed on disk), not a transient state to keep retyping remarks against; to retry, the
+          // user reopens the action from its button, same as any other failed one-shot action on
+          // this page. Only a true non-response (network/unexpected error, see .catch() below)
+          // leaves the modal open, since there's nothing to show as a final outcome yet.
+          if (remarksModal) remarksModal.hide();
           if (!data.success) {
             toast(data.message || 'Unable to complete this action.', 'error');
             return;
           }
-          if (remarksModal) remarksModal.hide();
           toast(data.message, 'success');
           updateReadyForMigrationButtonState();
           refreshActionHistory();
@@ -369,7 +381,7 @@
           openRemarksModal(
             'Insert as New Image',
             'Are you sure you want to insert this image as a new image to PHILARIS-RD? This action cannot be undone.',
-            function (remarks) { return postDocumentAction('InsertAsNew', doc.id, remarks); });
+            function (remarks) { return postDocumentAction('InsertAsNew', doc, remarks); });
         });
 
         var confirmDupBtn = document.createElement('button');
@@ -380,7 +392,7 @@
           openRemarksModal(
             'Confirm Duplicate',
             'Are you sure you want to confirm this image as a duplicate? This image will not be migrated to PHILARIS-RD. This action cannot be undone.',
-            function (remarks) { return postDocumentAction('ConfirmDuplicate', doc.id, remarks); });
+            function (remarks) { return postDocumentAction('ConfirmDuplicate', doc, remarks); });
         });
 
         wrap.appendChild(insertBtn);

@@ -127,23 +127,30 @@ public class MigrationService : IMigrationService
         // the default rather than letting an arbitrary page size through.
         var pageSize = request.PageSize is 10 or 25 or 50 or 100 ? request.PageSize : 25;
 
-        // One row per (RdCode, RangeEntryNumber) group, not one row per MigrationRecords.Id
-        // (2026-12-04, client-confirmed: Titles sharing an Entry Number now go out in a single
-        // CreateSDConversion call - see ProcessMigrationGroupAsync - so they must not appear as
-        // separate list rows either, only as separate entries nested in that one row's Associated
-        // Title Records table, same grouping key GetByIdAsync already uses). Two-phase so this
-        // stays a single, simple, EF-translatable query rather than a fragile "first row per
-        // group" window-function pattern: page over the group keys first (cheap aggregate
-        // projection), then fetch just the representative (lowest Id) row per paged group. Every
-        // field MapToListItem reads ends up identical across a group's members once they're
-        // processed together (see ProcessMigrationGroupAsync), so the lowest-Id row alone is a
-        // faithful stand-in for the whole group - no new aggregation logic needed here.
+        // One row per (RdCode, RangeEntryNumber, MigrationBatchId) group, not one row per
+        // MigrationRecords.Id (2026-12-04, client-confirmed: Titles sharing an Entry Number now go
+        // out in a single CreateSDConversion call - see ProcessMigrationGroupAsync - so they must
+        // not appear as separate list rows either, only as separate entries nested in that one
+        // row's Associated Title Records table, same grouping key GetByIdAsync already uses).
+        // MigrationBatchId added to the key 2026-12-05 (client-confirmed): a later resubmission of
+        // the same (RdCode, RangeEntryNumber) with different documents creates rows stamped with a
+        // NEW MigrationBatchId (see MigrationRecord.MigrationBatchId), and must show as its own
+        // separate record here, not merged into/hidden behind the earlier submission's row -
+        // Reprocess/Insert as New Image/Confirm Duplicate never change this column, so retrying an
+        // existing row never splits it away from its own group. Two-phase so this stays a single,
+        // simple, EF-translatable query rather than a fragile "first row per group" window-function
+        // pattern: page over the group keys first (cheap aggregate projection), then fetch just the
+        // representative (lowest Id) row per paged group. Every field MapToListItem reads ends up
+        // identical across a group's members once they're processed together (see
+        // ProcessMigrationGroupAsync), so the lowest-Id row alone is a faithful stand-in for the
+        // whole group - no new aggregation logic needed here.
         var groupKeysQuery = query
-            .GroupBy(r => new { r.RdCode, r.RangeEntryNumber })
+            .GroupBy(r => new { r.RdCode, r.RangeEntryNumber, r.MigrationBatchId })
             .Select(g => new
             {
                 g.Key.RdCode,
                 g.Key.RangeEntryNumber,
+                g.Key.MigrationBatchId,
                 MinId = g.Min(r => r.Id),
                 MaxDate = g.Max(r => r.MigrationDate),
             });
@@ -224,11 +231,22 @@ public class MigrationService : IMigrationService
     // underlying MigrationStatus/MigrationProcessingStatus enums and their own StatusDisplay maps
     // are unchanged and still drive DB storage (MigrationRecordConfiguration's HasConversion) and
     // the Action History table's per-row status text.
-    private static string ConsolidatedMigrationStatus(MigrationRecord r)
+    private static string ConsolidatedMigrationStatus(MigrationRecord r) =>
+        ConsolidatedMigrationStatus(r.ProcessingStatus, r.SdStatus, r.TargetSystemValidation, r.MigrationStatus);
+
+    // Same bucketing as above, parameterized over just the 4 underlying fields it actually reads -
+    // lets DashboardService (2026-12-04 Dashboard spec review) bucket its own per-RD Migrated/
+    // Failed Migration folder counts the exact same way Migration Monitoring does, by projecting
+    // only these columns instead of pulling full MigrationRecord entities, WITHOUT maintaining a
+    // second, independent copy of this logic that could silently drift from this one (which is
+    // exactly the gap that review found - the Dashboard's old Migrated/Failed Migration counts used
+    // their own separate, now-stale definitions that predated the 2026-12-04 Migration Status spec
+    // fixes above). This is the single source of truth both now share.
+    internal static string ConsolidatedMigrationStatus(MigrationProcessingStatus? processingStatus, SupportingDocumentStatus? sdStatus, string? targetSystemValidation, MigrationStatus? migrationStatus)
     {
-        if (r.ProcessingStatus.HasValue)
+        if (processingStatus.HasValue)
         {
-            return r.ProcessingStatus.Value switch
+            return processingStatus.Value switch
             {
                 MigrationProcessingStatus.Processing => "Migrating",
                 // Client spec, item (d), 2026-12-04: "Failed Migration" - a failure at any
@@ -238,16 +256,16 @@ public class MigrationService : IMigrationService
                 // combination isn't retried outright) while SdStatus = Failed (at least one
                 // document's migration failed outright) - that combination now displays "Failed
                 // Migration" here, ahead of All Duplicate/N-A/Migrated below.
-                MigrationProcessingStatus.Completed when r.SdStatus == SupportingDocumentStatus.Failed => "Failed Migration",
+                MigrationProcessingStatus.Completed when sdStatus == SupportingDocumentStatus.Failed => "Failed Migration",
                 // Client spec, item (f): "All Duplicate" - completed, but every supporting document
                 // was a duplicate, none genuinely migrated - takes priority over the general
                 // "Migrated" case below for that one specific, already-computed SdStatus value.
-                MigrationProcessingStatus.Completed when r.SdStatus == SupportingDocumentStatus.AllDuplicate => "All Duplicate",
+                MigrationProcessingStatus.Completed when sdStatus == SupportingDocumentStatus.AllDuplicate => "All Duplicate",
                 // Client spec, item (b)/(c), 2026-12-04: "N/A" vs "Migrated" is decided by this
                 // same completed call's own Target System Validation outcome - "Existing" means no
                 // migration was actually required (the Entry Record already existed in the target
                 // system), "Not Existing" means the migration genuinely happened.
-                MigrationProcessingStatus.Completed when r.TargetSystemValidation == "Existing" => "N/A",
+                MigrationProcessingStatus.Completed when targetSystemValidation == "Existing" => "N/A",
                 MigrationProcessingStatus.Completed => "Migrated",
                 MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending => "Failed Migration",
                 MigrationProcessingStatus.Pending => "Ready for Migration",
@@ -255,7 +273,7 @@ public class MigrationService : IMigrationService
             };
         }
 
-        return r.MigrationStatus switch
+        return migrationStatus switch
         {
             MigrationStatus.ReadyForMigration => "Ready for Migration",
             MigrationStatus.MigratedToExisting or MigrationStatus.MigratedAsNew => "Migrated",
@@ -336,20 +354,31 @@ public class MigrationService : IMigrationService
         // NVARCHAR column, so this can't be translated to SQL and is applied after materializing
         // the small sibling set.
         //
-        // Supporting Documents (below, record.Documents) deliberately stay scoped to THIS record's
-        // own rows only, never aggregated across the broader Level-1 group here - each sibling
-        // MigrationRecord (regardless of which processing instance it came from) independently
-        // owns its own MigrationDocuments and goes through Initiate Migration/Reprocess on its own
-        // schedule; consolidating their documents into one shared view would risk misrepresenting
-        // one sibling's own migration outcome as another's ("Preserve individual migration
-        // statuses... do not incorrectly merge independent migration status records").
+        // Supporting Documents (built in MapToDetail from record.Documents + titleRecords' own
+        // Documents) now aggregates across every sibling sharing this Level-1 group too (client
+        // requirement, 2026-12-04 - same reasoning as Associated Title Records above: nothing
+        // should be silently discarded just because it belongs to a different sibling). Each
+        // sibling MigrationRecord independently owns its own MigrationDocuments and goes through
+        // Initiate Migration/Reprocess on its own schedule, so every document here keeps its own
+        // real per-document outcome and carries MigrationRecordDto.MigrationRecordId pointing at
+        // its true owning row - nothing is merged/averaged across siblings, only pooled for
+        // display, and every per-document action is routed back to that real owner.
         // Only siblings actually attempted so far (Migrating/Migrated/Failed Migration) belong
         // here - one still sitting at "Ready for Migration" hasn't been sent yet and has no real
         // response to show, so listing it alongside an already-migrated sibling falsely implies
         // it was part of that outcome (client bug report, 2026-12-01: a combination not yet sent
         // was shown next to one that had already migrated, under the same Entry Record).
+        //
+        // MigrationBatchId added to this match 2026-12-05 (client-confirmed): a later resubmission
+        // of this same (RdCode, RangeEntryNumber) with different documents is stamped with a NEW
+        // MigrationBatchId and must show as its own separate Entry Record here, not consolidated
+        // into this one's Associated Title Records/Supporting Documents - see
+        // MigrationRecord.MigrationBatchId. EF translates this as a null-safe comparison, so legacy
+        // rows (MigrationBatchId still null) keep consolidating by (RdCode, RangeEntryNumber) alone,
+        // same as before this column existed.
         var titleRecords = (await _context.MigrationRecords.AsNoTracking()
-            .Where(m => m.RdCode == record.RdCode && m.RangeEntryNumber == record.RangeEntryNumber)
+            .Include(m => m.Documents).ThenInclude(d => d.CodeLookup)
+            .Where(m => m.RdCode == record.RdCode && m.RangeEntryNumber == record.RangeEntryNumber && m.MigrationBatchId == record.MigrationBatchId)
             .OrderBy(m => m.Id)
             .ToListAsync(cancellationToken))
             .Where(m => ConsolidatedMigrationStatus(m) != "Ready for Migration")
@@ -357,10 +386,22 @@ public class MigrationService : IMigrationService
             .ThenBy(m => m.TitleSequence)
             .ToList();
 
+        // Action History now aggregates across the same batch-scoped Associated Title Records group
+        // as titleRecords above (2026-12-05, client-confirmed) - a sibling-propagated change (e.g.
+        // Confirm Duplicate/Insert as New Image resolving another Title's identical document copy -
+        // see FindSiblingDuplicateDocumentsAsync) writes its own RecordHistory/trigger-log entries
+        // under that sibling's own Id, which were otherwise unreachable: Associated Title Records
+        // rows aren't clickable, and the List page only ever surfaces one representative row per
+        // group, so a non-representative sibling's own Details page/history was never actually
+        // reachable. A later resubmission's rows carry a different MigrationBatchId and are
+        // excluded here exactly like titleRecords excludes them above - this never crosses that
+        // boundary.
+        var batchMemberIds = new[] { record.Id }.Concat(titleRecords.Select(t => t.Id)).Distinct().ToList();
+
         // Action History: reads the existing MigrationRecords_Log audit trail (populated entirely
         // by trg_MigrationRecords_I/U/D - dct_sd_main.sql Section 23), not a new write path.
         var history = await _context.MigrationRecordLogEntries.AsNoTracking()
-            .Where(h => h.Id == record.Id)
+            .Where(h => h.Id.HasValue && batchMemberIds.Contains(h.Id.Value))
             .OrderByDescending(h => h.Log_Date)
             .ToListAsync(cancellationToken);
 
@@ -424,7 +465,7 @@ public class MigrationService : IMigrationService
         // MigrationRecordLogEntry/MigrationRecords_Log is read-only (populated solely by DB
         // triggers), so user actions can never be written there.
         var userActions = await _context.RecordHistory.AsNoTracking()
-            .Where(h => h.TableName == RecordHistoryTables.MigrationRecords && h.RecordId == record.Id)
+            .Where(h => h.TableName == RecordHistoryTables.MigrationRecords && h.RecordId.HasValue && batchMemberIds.Contains(h.RecordId.Value))
             .OrderByDescending(h => h.CreatedAt)
             .ToListAsync(cancellationToken);
 
@@ -682,44 +723,58 @@ public class MigrationService : IMigrationService
     // the same action.
     private async Task ProcessMigrationGroupAsync(IReadOnlyList<(MigrationRecord Record, decimal TitleSeq)> trackedGroup, bool isExplicitReprocess, CancellationToken cancellationToken)
     {
-        // Documents representative: lowest Id in the group. Every member's own Documents are
-        // guaranteed-identical copies (client-confirmed, 2026-12-04: "there is no change in
-        // documents" regardless of which Title Sequence) - the same "one representative,
-        // guaranteed-identical copies" invariant ManualValidationService's own
-        // BuildCombinedDocuments/PartitionIntoProcessingInstances already rely on for Manual
-        // Validation's consolidated Supporting Documents display.
-        var representative = trackedGroup.OrderBy(x => x.Record.Id).First().Record;
+        // Sub-grouped by EntryNumbersCsv (2026-12-05, client-confirmed - documents are NOT always
+        // identical across every member sharing (RdCode, RangeEntryNumber): two distinct
+        // EntryNumbersCsv values under the same Entry Number Range can genuinely carry different
+        // documents, same finding behind ManualValidationService's own EntryNumbersCsv-based
+        // Supporting Documents consolidation (PartitionIntoProcessingInstances/
+        // BuildCombinedDocuments). Every distinct EntryNumbersCsv value present gets its own
+        // representative (lowest Id within that value) and its own documents; every sub-group's
+        // documents are unioned into the ONE shared SupportingDocuments array sent in this group's
+        // single API call below (matching exactly what Manual Validation's own consolidated display
+        // already shows for this Entry Number), and the response is sliced back out per sub-group
+        // further down so each sub-group's members only ever reflect their OWN real documents' own
+        // real outcome - never a different sub-group's. A group where every member shares one
+        // EntryNumbersCsv value (the common case) produces exactly one sub-group, behaving
+        // identically to the single-representative logic this replaces.
+        var records = trackedGroup.Select(x => x.Record).ToList();
+        var representative = records.OrderBy(r => r.Id).First();
+
+        var subGroups = records
+            .GroupBy(r => !string.IsNullOrWhiteSpace(r.EntryNumbersCsv) ? $"csv:{r.EntryNumbersCsv.Trim()}" : $"solo:{r.Id}")
+            .Select(g => g.OrderBy(r => r.Id).ToList())
+            .Select(members => new
+            {
+                Members = members,
+                // Changed 2026-12-01: a document still classified "Others" (CodeLookupId == null)
+                // is now submitted to the SD Auto Conversion API too, same as any classified
+                // document - sent with DocumentId = d.DocumentName (the literal "OTHERS" marker,
+                // same value this column already holds for an unclassified document), and whatever
+                // the API returns for it (Inserted/Duplicate SD/missing-unrecognized) is saved and
+                // displayed exactly like any other document. Previously these were excluded
+                // entirely and auto-marked N/A (client requirement at the time) - that exclusion no
+                // longer applies.
+                //
+                // Still excludes anything already resolved by a PRIOR attempt (Migrated/DuplicateSd/
+                // Overwritten/InsertedAsNew/ConfirmedDuplicate) - a Reprocess only resubmits
+                // documents still Pending (never attempted) or Failed (missing/unrecognized last
+                // time), not ones that already succeeded. On the very first attempt this is a no-op
+                // (every document starts at Status = Pending, per
+                // ManualValidationService.MarkReadyForMigrationAsync).
+                DocumentsToSubmit = members[0].Documents
+                    .OrderBy(d => d.Id)
+                    .Where(d => d.Status is MigrationDocumentStatus.Pending or MigrationDocumentStatus.Failed)
+                    .ToList(),
+            })
+            .ToList();
+
+        // The one, combined list actually sent to the API - every sub-group's own representative
+        // documents, concatenated in sub-group order. This is what makes the request carry every
+        // genuinely distinct document set in the group, not just one representative's.
+        var documentsToSubmit = subGroups.SelectMany(s => s.DocumentsToSubmit).ToList();
 
         try
         {
-            // representative.Documents is the sole source of truth for the group's shared
-            // supporting documents - one row per document per member, created (Status = Pending)
-            // the moment each record entered Migration Monitoring (see
-            // ManualValidationService.MarkReadyForMigrationAsync), no longer re-parsed from JSON on
-            // every attempt. This is also what makes a Document Type correction
-            // (ApplyRealDocumentCorrectionsAsync, which sets CodeLookupId/DocumentName/
-            // SourceImagePath directly on these same rows) actually take effect on the next
-            // attempt, and what makes "update the existing row, never insert a new one" automatic
-            // below - the row being updated IS the row that was submitted.
-            //
-            // Changed 2026-12-01: a document still classified "Others" (CodeLookupId == null) is
-            // now submitted to the SD Auto Conversion API too, same as any classified document -
-            // sent with DocumentId = d.DocumentName (the literal "OTHERS" marker, same value this
-            // column already holds for an unclassified document), and whatever the API returns for
-            // it (Inserted/Duplicate SD/missing-unrecognized) is saved and displayed exactly like
-            // any other document. Previously these were excluded entirely and auto-marked N/A
-            // (client requirement at the time) - that exclusion no longer applies.
-            //
-            // Still excludes anything already resolved by a PRIOR attempt (Migrated/DuplicateSd/
-            // Overwritten/InsertedAsNew/ConfirmedDuplicate) - a Reprocess only resubmits documents
-            // still Pending (never attempted) or Failed (missing/unrecognized last time), not ones
-            // that already succeeded. On the very first attempt this is a no-op (every document
-            // starts at Status = Pending, per ManualValidationService.MarkReadyForMigrationAsync).
-            var documentsToSubmit = representative.Documents
-                .OrderBy(d => d.Id)
-                .Where(d => d.Status is MigrationDocumentStatus.Pending or MigrationDocumentStatus.Failed)
-                .ToList();
-
             if (documentsToSubmit.Count == 0)
             {
                 // Nothing left eligible to resubmit (every document already resolved from a prior
@@ -813,45 +868,13 @@ public class MigrationService : IMigrationService
             // Positional correlation - same rationale as the former SystemMigrationService
             // .ProcessOneAsync (the API's documentId/sequence are not reliable per-item keys; see
             // that history for the confirmed real-world example). documentsToSubmit[i] <->
-            // request.SupportingDocuments[i] <-> images[i], same order as submitted. Decided once
-            // here (against the representative's own documents, since every member's copy is
-            // guaranteed identical), then applied to every member's own rows in the per-member pass
-            // below - this is also what makes the group's shared recognizedCount/
-            // missingOrUnrecognized/ProcessingStatus outcome identical across every member.
+            // request.SupportingDocuments[i] <-> images[i], same order as submitted (sub-group by
+            // sub-group, in the same order they were concatenated into documentsToSubmit above).
             var images = result.Response.Images;
-            var recognizedCount = 0;
-            var missingOrUnrecognized = new List<string>();
-
-            for (var i = 0; i < documentsToSubmit.Count; i++)
-            {
-                var submitted = request.SupportingDocuments[i];
-                var image = i < images.Count ? images[i] : null;
-
-                // An "Others"/unclassified document (sent with DocumentId "OTHERS" - see
-                // documentsToSubmit above) is expected to come back with Status "N/A" rather than
-                // Inserted/Duplicate SD, since the API never actually filed it anywhere - this is a
-                // genuine, expected outcome, not a failure, so it doesn't count toward
-                // missingOrUnrecognized and doesn't block the record from reading "Migrated".
-                // (Unconfirmed against a real response sample as of 2026-12-01 - verify the exact
-                // status string once the client's Dev environment actually returns one.)
-                if (image is not null && string.Equals(image.Status, "N/A", StringComparison.OrdinalIgnoreCase))
-                {
-                    recognizedCount++;
-                    continue;
-                }
-
-                if (image is null || (image.Status != "Inserted" && image.Status != "Duplicate SD"))
-                {
-                    missingOrUnrecognized.Add(submitted.DocumentId);
-                    continue;
-                }
-
-                recognizedCount++;
-            }
 
             // More response images than were submitted - a genuine "unmatched" case. Logged for
             // investigation, never inserted (client requirement, 2026-11-12). Logged once for the
-            // group, not once per member.
+            // whole group, not once per sub-group/member.
             if (images.Count > documentsToSubmit.Count)
             {
                 for (var i = documentsToSubmit.Count; i < images.Count; i++)
@@ -862,47 +885,6 @@ public class MigrationService : IMigrationService
                 }
             }
 
-            // Apply the same per-document outcome to every group member's own copy of these rows
-            // (each member keeps its own independently-tracked MigrationDocuments rows, even
-            // though their content is a guaranteed-identical copy - see the representative comment
-            // above).
-            foreach (var (tracked, _) in trackedGroup)
-            {
-                var memberDocumentsToSubmit = tracked.Documents
-                    .OrderBy(d => d.Id)
-                    .Where(d => d.Status is MigrationDocumentStatus.Pending or MigrationDocumentStatus.Failed)
-                    .ToList();
-
-                for (var i = 0; i < memberDocumentsToSubmit.Count; i++)
-                {
-                    var document = memberDocumentsToSubmit[i];
-                    var image = i < images.Count ? images[i] : null;
-
-                    if (image is not null && string.Equals(image.Status, "N/A", StringComparison.OrdinalIgnoreCase))
-                    {
-                        UpsertNotApplicableDocument(document, image);
-                        continue;
-                    }
-
-                    if (image is null || (image.Status != "Inserted" && image.Status != "Duplicate SD"))
-                    {
-                        var reason = image is null
-                            ? "This document was not returned by the SD Auto Conversion API response."
-                            : $"The SD Auto Conversion API returned an unrecognized status '{image.Status}' for this document.";
-                        UpsertFailedMigrationDocument(document, reason);
-                        continue;
-                    }
-
-                    UpsertMigrationDocument(document, image);
-                }
-
-                // Section 5.3: merge the API response into the same Document_Json column,
-                // preserving the original supporting-document information rather than overwriting
-                // it. Each member keeps its own DocumentJson column, now updated from the same
-                // shared response.
-                tracked.DocumentJson = MergeDocumentJsonWithApiResponse(tracked.DocumentJson, result.Response);
-            }
-
             // Changed 2026-12-01: the Entry/Title combination now shows "Migrated" as soon as AT
             // LEAST ONE submitted document succeeds, not only when every document succeeds - only
             // a complete wipeout (recognizedCount == 0) still counts as this combination's own
@@ -911,36 +893,122 @@ public class MigrationService : IMigrationService
             // comes from SdStatus == Failed (RecalculateSupportingDocumentStatusAsync below, set
             // whenever any document is Failed) rather than from this ProcessingStatus, specifically
             // so a document can still be retried after the record itself already reads "Migrated".
-            // recognizedCount/missingOrUnrecognized are shared (computed once above against the
-            // representative), so every member reaches the same ProcessingStatus/LastFailureReason
-            // - only TitleTargetSystemValidation genuinely differs per member below.
-            if (recognizedCount > 0)
+            //
+            // recognizedCount/missingOrUnrecognized (2026-12-05) are now computed PER SUB-GROUP,
+            // from that sub-group's own slice of images - no longer shared across the whole
+            // trackedGroup, since two sub-groups can now genuinely submit different documents and
+            // get genuinely different outcomes. Only TargetSystemValidation (entry-level, above)
+            // and TitleTargetSystemValidation (looked up per member's own TitleSeq, below) are the
+            // two values that were always correctly independent of this.
+            var offset = 0;
+            foreach (var subGroup in subGroups)
             {
-                foreach (var (tracked, titleSeq) in trackedGroup)
+                var count = subGroup.DocumentsToSubmit.Count;
+                var ownImages = images.Skip(offset).Take(count).ToList();
+                offset += count;
+
+                var recognizedCount = 0;
+                var missingOrUnrecognized = new List<string>();
+                for (var i = 0; i < subGroup.DocumentsToSubmit.Count; i++)
                 {
-                    tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
-                    tracked.ProcessingCompletedAt = now;
-                    tracked.MigratedToRdName = tracked.RdName;
-                    tracked.TargetSystemActivationStatus = "Activated";
-                    // Looked up per member by its own TitleSeq, not assumed to be TitleStatus[0] -
-                    // a group carries more than one entry here (client-confirmed, 2026-12-04).
-                    tracked.TitleTargetSystemValidation = MapTitleTargetSystemValidation(result.Response, titleSeq);
-                    tracked.LastFailureReason = recognizedCount < documentsToSubmit.Count
-                        ? Truncate(
-                            $"{missingOrUnrecognized.Count} of {documentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
-                            500)
-                        : null;
+                    var submitted = subGroup.DocumentsToSubmit[i];
+                    var image = i < ownImages.Count ? ownImages[i] : null;
+
+                    // An "Others"/unclassified document (sent with DocumentId "OTHERS" - see
+                    // DocumentsToSubmit above) is expected to come back with Status "N/A" rather
+                    // than Inserted/Duplicate SD, since the API never actually filed it anywhere -
+                    // this is a genuine, expected outcome, not a failure, so it doesn't count
+                    // toward missingOrUnrecognized and doesn't block the record from reading
+                    // "Migrated". (Unconfirmed against a real response sample as of 2026-12-01 -
+                    // verify the exact status string once the client's Dev environment actually
+                    // returns one.)
+                    if (image is not null && string.Equals(image.Status, "N/A", StringComparison.OrdinalIgnoreCase))
+                    {
+                        recognizedCount++;
+                        continue;
+                    }
+
+                    if (image is null || (image.Status != "Inserted" && image.Status != "Duplicate SD"))
+                    {
+                        missingOrUnrecognized.Add(submitted.DocumentName);
+                        continue;
+                    }
+
+                    recognizedCount++;
                 }
-            }
-            else
-            {
-                foreach (var (tracked, _) in trackedGroup)
+
+                // Apply this sub-group's own per-document outcome to every one of its own
+                // members' own copy of these rows (each member keeps its own
+                // independently-tracked MigrationDocuments rows, even though their content is a
+                // guaranteed-identical copy within this ONE sub-group).
+                foreach (var tracked in subGroup.Members)
                 {
-                    tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
-                    tracked.LastFailureReason = Truncate(
-                        $"{missingOrUnrecognized.Count} of {documentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
-                        500);
-                    tracked.TargetSystemActivationStatus = "Not Activated";
+                    var memberDocumentsToSubmit = tracked.Documents
+                        .OrderBy(d => d.Id)
+                        .Where(d => d.Status is MigrationDocumentStatus.Pending or MigrationDocumentStatus.Failed)
+                        .ToList();
+
+                    for (var i = 0; i < memberDocumentsToSubmit.Count; i++)
+                    {
+                        var document = memberDocumentsToSubmit[i];
+                        var image = i < ownImages.Count ? ownImages[i] : null;
+
+                        if (image is not null && string.Equals(image.Status, "N/A", StringComparison.OrdinalIgnoreCase))
+                        {
+                            UpsertNotApplicableDocument(document, image);
+                            continue;
+                        }
+
+                        if (image is null || (image.Status != "Inserted" && image.Status != "Duplicate SD"))
+                        {
+                            var reason = image is null
+                                ? "This document was not returned by the SD Auto Conversion API response."
+                                : $"The SD Auto Conversion API returned an unrecognized status '{image.Status}' for this document.";
+                            UpsertFailedMigrationDocument(document, reason);
+                            continue;
+                        }
+
+                        UpsertMigrationDocument(document, image);
+                    }
+
+                    // Section 5.3: merge the API response into the same Document_Json column,
+                    // preserving the original supporting-document information rather than
+                    // overwriting it. Each member keeps its own DocumentJson column, now updated
+                    // from the same shared response (the full response, same as before - this
+                    // column is a raw audit copy, not filtered per sub-group).
+                    tracked.DocumentJson = MergeDocumentJsonWithApiResponse(tracked.DocumentJson, result.Response);
+                }
+
+                var subGroupTracked = trackedGroup.Where(x => subGroup.Members.Contains(x.Record)).ToList();
+                if (recognizedCount > 0)
+                {
+                    foreach (var (tracked, titleSeq) in subGroupTracked)
+                    {
+                        tracked.ProcessingStatus = MigrationProcessingStatus.Completed;
+                        tracked.ProcessingCompletedAt = now;
+                        tracked.MigratedToRdName = tracked.RdName;
+                        tracked.TargetSystemActivationStatus = "Activated";
+                        // Looked up per member by its own TitleSeq, not assumed to be
+                        // TitleStatus[0] - a group carries more than one entry here
+                        // (client-confirmed, 2026-12-04).
+                        tracked.TitleTargetSystemValidation = MapTitleTargetSystemValidation(result.Response, titleSeq);
+                        tracked.LastFailureReason = recognizedCount < subGroup.DocumentsToSubmit.Count
+                            ? Truncate(
+                                $"{missingOrUnrecognized.Count} of {subGroup.DocumentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
+                                500)
+                            : null;
+                    }
+                }
+                else
+                {
+                    foreach (var (tracked, _) in subGroupTracked)
+                    {
+                        tracked.ProcessingStatus = MigrationProcessingStatus.RetryPending;
+                        tracked.LastFailureReason = Truncate(
+                            $"{missingOrUnrecognized.Count} of {subGroup.DocumentsToSubmit.Count} supporting document(s) missing or unrecognized in the API response: {string.Join(", ", missingOrUnrecognized)}",
+                            500);
+                        tracked.TargetSystemActivationStatus = "Not Activated";
+                    }
                 }
             }
 
@@ -950,12 +1018,16 @@ public class MigrationService : IMigrationService
                 await RecalculateSupportingDocumentStatusAsync(tracked.Id, cancellationToken);
             }
 
-            if (trackedGroup[0].Record.ProcessingStatus == MigrationProcessingStatus.Completed)
+            // No longer gated on trackedGroup[0].Record.ProcessingStatus (2026-12-05) - ProcessingStatus
+            // can now genuinely differ across sub-groups within the same trackedGroup, so that single
+            // check is no longer a reliable stand-in for "is everything done". Calling this per distinct
+            // RequestNumber unconditionally is safe and correct either way: it re-queries the database
+            // itself for whether EVERY MigrationRecord under that RequestNumber is actually Completed
+            // (see MarkManualValidationRequestMigratedIfCompleteAsync), exactly as the no-call branch
+            // above already does unconditionally.
+            foreach (var requestNumber in trackedGroup.Select(x => x.Record.RequestNumber).Distinct())
             {
-                foreach (var requestNumber in trackedGroup.Select(x => x.Record.RequestNumber).Distinct())
-                {
-                    await MarkManualValidationRequestMigratedIfCompleteAsync(requestNumber, cancellationToken);
-                }
+                await MarkManualValidationRequestMigratedIfCompleteAsync(requestNumber, cancellationToken);
             }
 
             // Reprocess Migration (spec section 10.2) - re-clicking Initiate Migration on a record
@@ -1187,6 +1259,7 @@ public class MigrationService : IMigrationService
         document.ActionDate = DateTime.UtcNow;
 
         var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
+        var affectedRecordIds = new HashSet<int> { migrationId };
         _context.RecordHistory.Add(new RecordHistory
         {
             TableName = RecordHistoryTables.MigrationRecords,
@@ -1199,8 +1272,45 @@ public class MigrationService : IMigrationService
             CreatedAt = DateTime.UtcNow,
         });
 
+        // Propagates to every sub-group sibling's own guaranteed-identical copy of this exact
+        // document (2026-12-05) - same reasoning as ConfirmDuplicateAsync above. The physical file
+        // was only ever renamed ONCE (originalPath -> newPath is the same file on disk every
+        // sub-group sibling's own row already referenced) - this only updates each sibling's own
+        // bookkeeping columns to point at that same renamed file and outcome, never a second
+        // physical rename or a second API submission.
+        foreach (var (sibling, siblingRecord) in await FindSiblingDuplicateDocumentsAsync(record, originalPath, cancellationToken))
+        {
+            sibling.FileName = document.FileName;
+            sibling.SourceImagePath = document.SourceImagePath;
+            sibling.DestinationPath = document.DestinationPath;
+            sibling.SizeBytes = document.SizeBytes;
+            sibling.Sequence = document.Sequence;
+            sibling.ReasonForFailing = null;
+            sibling.Status = MigrationDocumentStatus.InsertedAsNew;
+            sibling.TargetSystemValidation = document.TargetSystemValidation;
+            sibling.PerformedByUserId = document.PerformedByUserId;
+            sibling.PerformedByUsername = document.PerformedByUsername;
+            sibling.ActionDate = document.ActionDate;
+            affectedRecordIds.Add(siblingRecord.Id);
+
+            _context.RecordHistory.Add(new RecordHistory
+            {
+                TableName = RecordHistoryTables.MigrationRecords,
+                RecordId = siblingRecord.Id,
+                RefNo = siblingRecord.RequestNumber,
+                Action = "Insert as New Image",
+                Remarks = $"Image File Name: {sibling.FileName} | Remarks: {trimmedRemarks} (same document, also inserted via another Title Record)",
+                ByUserId = _currentUserService.UserId,
+                ByUsername = displayName ?? "system",
+                CreatedAt = DateTime.UtcNow,
+            });
+        }
+
         await _context.SaveChangesAsync(cancellationToken);
-        await RecalculateSupportingDocumentStatusAsync(migrationId, cancellationToken);
+        foreach (var affectedId in affectedRecordIds)
+        {
+            await RecalculateSupportingDocumentStatusAsync(affectedId, cancellationToken);
+        }
 
         return await GetByIdAsync(migrationId, cancellationToken);
     }
@@ -1209,6 +1319,7 @@ public class MigrationService : IMigrationService
     {
         var trimmedRemarks = ValidateRemarks(remarks);
         var document = await GetDuplicateDocumentForActionAsync(migrationId, documentId, cancellationToken);
+        var originalSourceImagePath = document.SourceImagePath;
 
         document.Status = MigrationDocumentStatus.ConfirmedDuplicate;
         document.PerformedByUserId = _currentUserService.UserId;
@@ -1216,6 +1327,7 @@ public class MigrationService : IMigrationService
         document.ActionDate = DateTime.UtcNow;
 
         var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
+        var affectedRecordIds = new HashSet<int> { migrationId };
         _context.RecordHistory.Add(new RecordHistory
         {
             TableName = RecordHistoryTables.MigrationRecords,
@@ -1228,8 +1340,36 @@ public class MigrationService : IMigrationService
             CreatedAt = DateTime.UtcNow,
         });
 
+        // Propagates to every sub-group sibling's own guaranteed-identical copy of this exact
+        // document (2026-12-05) - same reasoning as ManualValidationService's own duplicate-flag
+        // propagation - so resolving one Title's copy doesn't leave an identical twin under
+        // another Title still sitting at Duplicate SD.
+        foreach (var (sibling, siblingRecord) in await FindSiblingDuplicateDocumentsAsync(document.MigrationRecord, originalSourceImagePath, cancellationToken))
+        {
+            sibling.Status = MigrationDocumentStatus.ConfirmedDuplicate;
+            sibling.PerformedByUserId = document.PerformedByUserId;
+            sibling.PerformedByUsername = document.PerformedByUsername;
+            sibling.ActionDate = document.ActionDate;
+            affectedRecordIds.Add(siblingRecord.Id);
+
+            _context.RecordHistory.Add(new RecordHistory
+            {
+                TableName = RecordHistoryTables.MigrationRecords,
+                RecordId = siblingRecord.Id,
+                RefNo = siblingRecord.RequestNumber,
+                Action = "Confirm Duplicate",
+                Remarks = $"Image File Name: {sibling.FileName} | Remarks: {trimmedRemarks} (same document, also confirmed via another Title Record)",
+                ByUserId = _currentUserService.UserId,
+                ByUsername = displayName ?? "system",
+                CreatedAt = DateTime.UtcNow,
+            });
+        }
+
         await _context.SaveChangesAsync(cancellationToken);
-        await RecalculateSupportingDocumentStatusAsync(migrationId, cancellationToken);
+        foreach (var affectedId in affectedRecordIds)
+        {
+            await RecalculateSupportingDocumentStatusAsync(affectedId, cancellationToken);
+        }
 
         return await GetByIdAsync(migrationId, cancellationToken);
     }
@@ -1350,6 +1490,49 @@ public class MigrationService : IMigrationService
         }
 
         return document;
+    }
+
+    // Finds every OTHER MigrationRecord sharing `record`'s own EntryNumbersCsv value (its sub-group
+    // sibling, per ProcessMigrationGroupAsync's own EntryNumbersCsv-based grouping - see that
+    // method's comment) and, within each, the document that is a guaranteed-identical copy of the
+    // one being resolved - matched by `originalSourceImagePath` (must be captured by the caller
+    // BEFORE any rename, since that's the one value every sub-group sibling's own copy was created
+    // with identically - see ManualValidationService.DocumentIdentityKey's equivalent reasoning).
+    // Only a sibling copy still sitting at Duplicate SD itself is matched - one already resolved
+    // (independently, or by a previous call to this same propagation) is left untouched, never
+    // re-resolved. A blank EntryNumbersCsv never matches anything (solo instance, same convention
+    // ProcessMigrationGroupAsync's own sub-grouping uses).
+    private async Task<List<(MigrationDocument Document, MigrationRecord Record)>> FindSiblingDuplicateDocumentsAsync(
+        MigrationRecord record, string? originalSourceImagePath, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(record.EntryNumbersCsv) || string.IsNullOrWhiteSpace(originalSourceImagePath))
+        {
+            return [];
+        }
+
+        var trimmedCsv = record.EntryNumbersCsv.Trim();
+        var siblingRecords = await _context.MigrationRecords
+            .Include(m => m.Documents)
+            .Where(m => m.Id != record.Id
+                && m.RdCode == record.RdCode
+                && m.RangeEntryNumber == record.RangeEntryNumber
+                // Added 2026-12-05 (client-confirmed): also scoped to the same MigrationBatchId, so
+                // a resubmission that happens to carry the same EntryNumbersCsv as an earlier,
+                // separate batch never reaches back and resolves that earlier batch's own document
+                // - propagation must stay inside the one record/batch the acted-upon document
+                // belongs to. Null-safe (EF translates == on a nullable column correctly), so
+                // legacy rows (MigrationBatchId still null) keep matching each other exactly as
+                // before this column existed.
+                && m.MigrationBatchId == record.MigrationBatchId
+                && m.EntryNumbersCsv != null && m.EntryNumbersCsv.Trim() == trimmedCsv)
+            .ToListAsync(cancellationToken);
+
+        return siblingRecords
+            .SelectMany(m => m.Documents
+                .Where(d => d.Status == MigrationDocumentStatus.DuplicateSd
+                    && string.Equals(d.SourceImagePath, originalSourceImagePath, StringComparison.OrdinalIgnoreCase))
+                .Select(d => (Document: d, Record: m)))
+            .ToList();
     }
 
     // Manual corrections Save (spec section 4): persists RD Code (only when this record is
@@ -1900,41 +2083,57 @@ public class MigrationService : IMigrationService
         // Document Type ascending, then Image File Name ascending - the Supporting Document
         // Images table and the viewer's Previous/Next navigation share this exact same order
         // (the JS simply walks the array this DTO list is rendered from), so they can never
-        // disagree. Nulls (unresolved Document Type) sort first. r.Documents always has one row
-        // per supporting document from record creation onward (Status = Pending until the SD
-        // Auto Conversion API responds) - no JSON-blob fallback needed anymore.
-        Documents = r.Documents
-            .OrderBy(d => d.CodeLookup?.Name)
-            .ThenBy(d => d.FileName)
-            .Select(d => new MigrationDocumentDto
+        // disagree. Nulls (unresolved Document Type) sort first.
+        //
+        // Deduped by distinct EntryNumbersCsv (2026-12-05) - a raw union of every sibling's own
+        // Documents (2026-12-04's first version of this) double-listed two Titles that share one
+        // EntryNumbersCsv value, since each keeps its own, separately-tracked but
+        // guaranteed-identical copy of the same documents (same invariant
+        // ProcessMigrationGroupAsync's own sub-grouping now relies on for submission - see its
+        // comment). One representative (lowest Id) per distinct EntryNumbersCsv value found across
+        // r + every sibling in titleRecords is picked, and only THAT representative's own Documents
+        // are shown - r's own EntryNumbersCsv value is never excluded/special-cased here (unlike
+        // the old raw-union version), since it's just one more value in the same grouping.
+        Documents = new[] { r }.Concat(titleRecords.Where(t => t.Id != r.Id))
+            .GroupBy(m => !string.IsNullOrWhiteSpace(m.EntryNumbersCsv) ? $"csv:{m.EntryNumbersCsv.Trim()}" : $"solo:{m.Id}")
+            .Select(g => g.OrderBy(m => m.Id).First())
+            .SelectMany(owner => owner.Documents.Select(d => (Document: d, Owner: owner)))
+            .OrderBy(x => x.Document.CodeLookup?.Name)
+            .ThenBy(x => x.Document.FileName)
+            .Select(x => new MigrationDocumentDto
             {
-                Id = d.Id,
-                DocumentName = d.DocumentName,
-                FileName = d.FileName,
-                Status = d.Status.ToString(),
-                ExistingFileName = d.ExistingFileName,
-                PerformedBy = d.PerformedByUsername,
-                ActionDate = d.ActionDate,
-                DestinationPath = d.DestinationPath,
-                SizeBytes = d.SizeBytes,
-                DocumentType = d.CodeLookup?.Name,
-                SourceImagePath = d.SourceImagePath,
+                Id = x.Document.Id,
+                MigrationRecordId = x.Owner.Id,
+                DocumentName = x.Document.DocumentName,
+                FileName = x.Document.FileName,
+                Status = x.Document.Status.ToString(),
+                ExistingFileName = x.Document.ExistingFileName,
+                PerformedBy = x.Document.PerformedByUsername,
+                ActionDate = x.Document.ActionDate,
+                DestinationPath = x.Document.DestinationPath,
+                SizeBytes = x.Document.SizeBytes,
+                DocumentType = x.Document.CodeLookup?.Name,
+                SourceImagePath = x.Document.SourceImagePath,
                 // Document-level value (MigrationDocuments.TargetSystemValidation) - independent
                 // of the parent record's own value at r.TargetSystemValidation, used for the
                 // Entry/Title level displays instead (see those two mappings).
-                TargetSystemValidation = d.TargetSystemValidation,
-                ReasonForFailing = d.ReasonForFailing,
+                TargetSystemValidation = x.Document.TargetSystemValidation,
+                ReasonForFailing = x.Document.ReasonForFailing,
                 // Editable while still unresolved (CodeLookupId null - "Others") - see
                 // MigrationService.ApplyRealDocumentCorrectionsAsync - OR, changed 2026-12-01,
                 // while it WAS originally Others and hasn't actually migrated successfully yet:
                 // a correction that's still Pending/Failed/NotApplicable can still be fixed again
                 // (and is what Reprocess resubmits); only a genuine success locks it permanently.
-                CanChangeDocumentType = d.CodeLookupId is null
-                    || (d.WasOriginallyOthers && d.Status is not (MigrationDocumentStatus.Migrated
+                // Restricted to x.Owner.Id == r.Id (2026-12-04): Document Type correction is
+                // submitted through Save, which only ever targets the opened record's own id -
+                // a pooled-in sibling's document stays view-only here; open that sibling's own
+                // Details page to correct it.
+                CanChangeDocumentType = x.Owner.Id == r.Id && (x.Document.CodeLookupId is null
+                    || (x.Document.WasOriginallyOthers && x.Document.Status is not (MigrationDocumentStatus.Migrated
                         or MigrationDocumentStatus.DuplicateSd
                         or MigrationDocumentStatus.InsertedAsNew
-                        or MigrationDocumentStatus.ConfirmedDuplicate)),
-                IsUnclassified = d.CodeLookupId is null,
+                        or MigrationDocumentStatus.ConfirmedDuplicate))),
+                IsUnclassified = x.Document.CodeLookupId is null,
             })
             .ToArray(),
         TitleRecords = titleRecords.Select(t => new MigrationTitleRecordDto

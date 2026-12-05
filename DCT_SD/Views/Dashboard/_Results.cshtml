@@ -2,12 +2,11 @@
 @using DCT_SD.Models.ViewModels
 @model DCT_SD.Models.PagedResult<DashboardRowDto>
 @{
-    // "—" (not the literal word "N/A") matches how every other table in this app already renders
-    // a "doesn't apply" cell (see Views/Migrations/_Results.cshtml, Views/ManualValidation/
-    // _Results.cshtml) - a 3-letter word repeated across half this table's cells (every
-    // Folder-only stat on an Images row, and vice versa) read as visual noise next to that
-    // established, quieter convention.
-    string Cell(int? value) => value.HasValue ? value.Value.ToString("N0") : "—";
+    // Literal "N/A" (2026-12-04 Dashboard spec review) - the Dashboard spec explicitly says twice
+    // ("For statuses that are not applicable to Folders/Images, the system shall display N/A") -
+    // unlike Migration Monitoring/Manual Validation's own "—" convention (their own, separately
+    // reviewed specs), this table's own written criteria asks for the literal word.
+    string Cell(int? value) => value.HasValue ? value.Value.ToString("N0") : "N/A";
 
     // Each RD contributes exactly 2 consecutive rows (Folder, then Images) - alternating a subtle
     // background tint per RD *pair* (not per row) makes that pairing readable at a glance and

@@ -92,6 +92,17 @@ public class MigrationRecord
     // Number" = one specific number, "Range Entry Number" = the full range it came from).
     public string? EntryNumberRangeCsv { get; set; }
 
+    // Added 2026-12-05 (client-confirmed: resubmitting the same RdCode/RangeEntryNumber/Title
+    // Sequence combination with different documents must show as its own separate record in
+    // Migration Monitoring, not merged into an earlier submission's row). Stamped with ONE new
+    // Guid per creation call - every row created together in the same "Ready for Migration" click,
+    // or the same CreateMigrationRecordsForOcrExtractionAsync call, shares the same value - and
+    // never written again afterward: Reprocess/InsertAsNewDocumentAsync/ConfirmDuplicateAsync all
+    // update an existing row in place and must never touch this column, so a retried/corrected row
+    // never splits away from its own batch. Null for rows created before this column existed -
+    // MigrationService groups those by (RdCode, RangeEntryNumber) alone, same as before.
+    public Guid? MigrationBatchId { get; set; }
+
     public OcrExtractionRecord? OcrExtractionRecord { get; set; }
     public ICollection<MigrationDocument> Documents { get; set; } = new List<MigrationDocument>();
 }

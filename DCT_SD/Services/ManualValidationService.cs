@@ -139,10 +139,11 @@ public class ManualValidationService : IManualValidationService
     // be processed multiple times under different physical folders (different OcrExtractionRecords
     // rows), and every one of those processing instances must still consolidate into this SAME
     // overall group, not split into separate ones just because the folder changed. See
-    // GetEntryNumberGroupAsync/PartitionIntoProcessingInstances for how FolderPath/
-    // OcrExtractionRecordId are instead used as a SECOND, narrower level - which processing
-    // instance (and therefore which DocumentsJson) a given row's documents come from - entirely
-    // within this broader group, never to decide what belongs in it.
+    // GetEntryNumberGroupAsync/PartitionIntoProcessingInstances for how EntryNumbersCsv (changed
+    // 2026-12-05 from OcrExtractionRecordId - see PartitionIntoProcessingInstances' own comment) is
+    // instead used as a SECOND, narrower level - which processing instance (and therefore which
+    // DocumentsJson) a given row's documents come from - entirely within this broader group, never
+    // to decide what belongs in it.
     private static List<List<ManualValidationRequest>> GroupMatchingRecords(List<ManualValidationRequest> matchingRecords) =>
         matchingRecords
             .GroupBy(r => string.IsNullOrWhiteSpace(r.RdCode) || string.IsNullOrWhiteSpace(r.EntryNumberRange)
@@ -606,9 +607,9 @@ public class ManualValidationService : IManualValidationService
 
     // Applies one or more pending Others -> real Document Type corrections in a single Save.
     // Every change's target document is resolved up front, against ONE pre-change sorted snapshot
-    // of the OPENED record's OWN DocumentsJson (see MapToDetail - the exact same source/sort that
-    // assigned each document's client-facing Id, since display no longer merges across the
-    // group) - because renaming a document changes its RenamedFileName (Image File Name), which is
+    // of the group's consolidated Supporting Documents list (see MapToDetail/BuildCombinedDocuments
+    // - the exact same source/sort that assigned each document's client-facing Id) - because
+    // renaming a document changes its RenamedFileName (Image File Name), which is
     // the sort key, resolving each change's index one at a time as it's applied would let an
     // earlier rename in this same batch shift the sort order and cause a later change to silently
     // target the wrong document.
@@ -940,12 +941,12 @@ public class ManualValidationService : IManualValidationService
         var group = await GetEntryNumberGroupAsync(record, cancellationToken);
         var (matches, perRecordItems) = ResolveDocumentInstance(group, documentId);
 
-        var wasDuplicate = matches[0].Duplicate == 1;
+        var wasDuplicate = matches[0].IsDuplicate == 1;
         if (wasDuplicate != isDuplicate)
         {
             foreach (var item in matches)
             {
-                item.Duplicate = isDuplicate ? 1 : 0;
+                item.IsDuplicate = isDuplicate ? 1 : 0;
             }
 
             var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
@@ -969,7 +970,7 @@ public class ManualValidationService : IManualValidationService
     }
 
     // Scans every supporting document across the WHOLE processing instance (every Title Record
-    // sharing this document's own OcrExtractionRecordId/folder - see ApplyDocumentTypeChanges's
+    // sharing this document's own EntryNumbersCsv value - see ApplyDocumentTypeChanges's
     // `instanceItemsFlat` - never a different processing instance in the same broader Entry
     // Number group) for ones already classified under the exact same Document ID + Document Name,
     // extracts the trailing "_<number>" sequence from their renamedFileName (matching
@@ -1139,6 +1140,14 @@ public class ManualValidationService : IManualValidationService
             {
                 throw new BusinessValidationException("Please complete all mandatory fields before marking this record as Ready for Migration.");
             }
+
+            // Client requirement, 2026-12-05: block the whole click if any sibling still has a
+            // supporting document classified "Others" - same "fail before changing anything" gate
+            // as the mandatory-fields check above.
+            if (HasUnclassifiedDocument(sibling))
+            {
+                throw new BusinessValidationException("Please select a valid document type for all supporting documents classified as \"Others\" before proceeding.");
+            }
         }
 
         // Added 2026-12-01 (automated migration of successfully extracted OCR records): if
@@ -1182,6 +1191,14 @@ public class ManualValidationService : IManualValidationService
         var documentTypeLookup = await _context.CodeLookups.AsNoTracking()
             .Where(c => c.LookupType == CodeLookupTypes.DocumentType)
             .ToDictionaryAsync(c => c.Code, c => c.Id, cancellationToken);
+
+        // One shared id for every MigrationRecord row this single click creates (2026-12-05,
+        // client-confirmed) - distinguishes this submission from an earlier or later one for the
+        // SAME (RdCode, RangeEntryNumber, TitleSequence) combination, so each shows as its own
+        // separate record in Migration Monitoring (see MigrationRecord.MigrationBatchId) instead of
+        // being merged into/hidden behind another submission's row. Generated once here, not per
+        // sibling/range value, so every row created across the whole group below shares it.
+        var migrationBatchId = Guid.NewGuid();
 
         foreach (var sibling in group)
         {
@@ -1230,7 +1247,7 @@ public class ManualValidationService : IManualValidationService
             // prepares the migration payload (MigrationService never re-reads DocumentsJson, only
             // these already-created rows) - while staying untouched in sibling.DocumentsJson and in
             // the verbatim MigrationRecord.DocumentJson copy below.
-            var documentItems = ParseDocumentItems(sibling.DocumentsJson).Where(d => d.Duplicate != 1).ToList();
+            var documentItems = ParseDocumentItems(sibling.DocumentsJson).Where(d => d.IsDuplicate != 1).ToList();
 
             // One MigrationRecords row per (sibling x split Entry Number Range value) combination
             // (client requirement, 2026-11-12, corrected 2026-11-27 to split the right field) -
@@ -1275,6 +1292,7 @@ public class ManualValidationService : IManualValidationService
                     // EntryNumberRange can have been corrected by the user (Manual Validation Save)
                     // since this sibling's original OCR extraction, while EntryNumbersCsv never is.
                     EntryNumberRangeCsv = sibling.EntryNumberRange,
+                    MigrationBatchId = migrationBatchId,
                 };
 
                 // One MigrationDocuments row per supporting document, created immediately - not
@@ -1374,7 +1392,14 @@ public class ManualValidationService : IManualValidationService
             .Where(c => c.LookupType == CodeLookupTypes.DocumentType)
             .ToDictionaryAsync(c => c.Code, c => c.Id, cancellationToken);
 
-        var documentItems = ParseDocumentItems(ocrRecord.DocumentsJson).Where(d => d.Duplicate != 1).ToList();
+        var documentItems = ParseDocumentItems(ocrRecord.DocumentsJson).Where(d => d.IsDuplicate != 1).ToList();
+
+        // One shared id for every MigrationRecord row this call creates (2026-12-05, client-
+        // confirmed) - see MigrationRecord.MigrationBatchId. A later automated-migration attempt
+        // for this same OcrExtractionRecord (e.g. after a correction) creates a fresh set of rows
+        // with their own new id here, so it shows as its own separate record in Migration
+        // Monitoring rather than merging into this one.
+        var migrationBatchId = Guid.NewGuid();
 
         var created = new List<MigrationRecord>();
         foreach (var rangeValue in missingRangeValues)
@@ -1398,6 +1423,7 @@ public class ManualValidationService : IManualValidationService
                 DocumentJson = ocrRecord.DocumentsJson,
                 RangeEntryNumber = rangeValue,
                 EntryNumberRangeCsv = ocrRecord.EntryNumberRange,
+                MigrationBatchId = migrationBatchId,
                 // No logged-in user initiates this path (OcrAutoMigrationHostedService runs with no
                 // HttpContext) - "Processed By" shows "System" rather than staying blank, 2026-12-02.
                 ProcessedByUsername = "System",
@@ -1407,14 +1433,23 @@ public class ManualValidationService : IManualValidationService
             {
                 var documentName = item.DocumentId ?? item.DocumentTypeCode ?? string.Empty;
                 var resolvedCodeLookupId = documentTypeLookup.TryGetValue(documentName, out var codeLookupId) ? codeLookupId : (int?)null;
+                var isOthers = resolvedCodeLookupId is null;
                 migrationRecord.Documents.Add(new MigrationDocument
                 {
                     DocumentName = documentName,
                     FileName = item.RenamedFileName,
                     SourceImagePath = item.ImagePath,
                     CodeLookupId = resolvedCodeLookupId,
-                    WasOriginallyOthers = resolvedCodeLookupId is null,
-                    Status = MigrationDocumentStatus.Pending,
+                    WasOriginallyOthers = isOthers,
+                    // "Others" documents are recorded but excluded from the Migration API request
+                    // (client-confirmed, 2026-12-05): NotApplicable keeps it out of
+                    // ProcessMigrationGroupAsync's documentsToSubmit filter (Pending/Failed only),
+                    // same filter ApplyRealDocumentCorrectionsAsync relies on to pick it back up
+                    // once a real Document Type is assigned. TargetSystemValidation is set to the
+                    // literal "Not Existing" (not left null) so the Details page shows that value
+                    // immediately, without waiting on a live API round-trip.
+                    Status = isOthers ? MigrationDocumentStatus.NotApplicable : MigrationDocumentStatus.Pending,
+                    TargetSystemValidation = isOthers ? "Not Existing" : null,
                 });
             }
 
@@ -1536,9 +1571,9 @@ public class ManualValidationService : IManualValidationService
     // Entry Number can legitimately be processed multiple times under different physical folders
     // (a different OcrExtractionRecords row each time), and every one of those processing
     // instances must still consolidate into this SAME overall group, never split into separate
-    // ones just because the folder changed. FolderPath/OcrExtractionRecordId instead identify
-    // which PROCESSING INSTANCE (and therefore which DocumentsJson) a row within this broader
-    // group belongs to - see PartitionIntoProcessingInstances/BuildCombinedDocuments below.
+    // ones just because the folder changed. EntryNumbersCsv instead identifies which PROCESSING
+    // INSTANCE (and therefore which DocumentsJson) a row within this broader group belongs to -
+    // see PartitionIntoProcessingInstances/BuildCombinedDocuments below.
     private async Task<List<ManualValidationRequest>> GetEntryNumberGroupAsync(ManualValidationRequest primary, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(primary.RdCode) || string.IsNullOrWhiteSpace(primary.EntryNumberRange))
@@ -1593,6 +1628,17 @@ public class ManualValidationService : IManualValidationService
         return missing.ToArray();
     }
 
+    // Client requirement, 2026-12-05: a supporting document still classified "Others" must block
+    // Ready for Migration - the user must select its real Document Type first. Checked against
+    // DocumentId, the field that actually holds the literal "OTHERS" sentinel until corrected (see
+    // DocumentJsonItem's own comment; DocumentName mirrors it, either would work). Excludes
+    // Duplicate-flagged documents (IsDuplicate == 1) since those are never submitted to migration
+    // at all - see MarkReadyForMigrationAsync's own identical `d.IsDuplicate != 1` filter below -
+    // so an Others document the user has already marked Duplicate can't block the click.
+    private static bool HasUnclassifiedDocument(ManualValidationRequest r) =>
+        ParseDocumentItems(r.DocumentsJson)
+            .Any(d => d.IsDuplicate != 1 && string.Equals(d.DocumentId, "OTHERS", StringComparison.OrdinalIgnoreCase));
+
     // LEVEL 2 - partitions a Level-1 Entry Number group (RdCode + EntryNumberRange) into individual
     // processing instances, each of which shares exactly one DocumentsJson (spec: "identical
     // DocumentsJson values are repeated across sibling records" within one instance). Keyed by
@@ -1602,23 +1648,34 @@ public class ManualValidationService : IManualValidationService
     // processing instance if it can be reused"). A row with no OcrExtractionRecordId at all forms
     // its own singleton instance, keyed by its own Id - two such rows are never assumed to be the
     // same instance just because both lack a link.
+    // LEVEL 2 - "processing instance" (changed 2026-12-05, per explicit client spec): the unit
+    // guaranteed to carry one identical DocumentsJson copy is identified by distinct EntryNumbersCsv
+    // value, not OcrExtractionRecordId. Previously this grouped by OcrExtractionRecordId, which
+    // silently merged rows that actually carry DIFFERENT DocumentsJson values whenever they shared
+    // one OCR extraction but had different EntryNumbersCsv splits (client bug report, 2026-12-05:
+    // under one RdCode + EntryNumberRange group with, e.g., EntryNumbersCsv "2000" on two siblings
+    // and "2000,2001" on two others, Supporting Documents only showed the first pair's 2 documents,
+    // silently dropping the other pair's 2 - 4 real documents, only 2 displayed). Representative =
+    // lowest Id within each distinct EntryNumbersCsv value. A blank/whitespace EntryNumbersCsv falls
+    // back to a solo-by-Id instance (never assumed identical to another blank one).
     private static List<List<ManualValidationRequest>> PartitionIntoProcessingInstances(List<ManualValidationRequest> group) =>
         group
-            .GroupBy(r => r.OcrExtractionRecordId.HasValue ? $"ocr:{r.OcrExtractionRecordId}" : $"solo:{r.Id}")
+            .GroupBy(r => !string.IsNullOrWhiteSpace(r.EntryNumbersCsv) ? $"csv:{r.EntryNumbersCsv.Trim()}" : $"solo:{r.Id}")
             .Select(g => g.OrderBy(r => r.Id).ToList())
             .ToList();
 
     // Builds the consolidated Supporting Documents list for an Entry Number group: one
-    // representative DocumentsJson per processing instance (the lowest-Id sibling in that
-    // instance - every other sibling in it is guaranteed to carry an identical copy, so only the
-    // representative's is ever parsed), UNIONED across every distinct processing instance found
-    // in the group - never just the single opened record's own instance. Different instances'
-    // document sets are combined, never overwritten or concatenated as raw JSON; identical
-    // documents repeated across sibling rows WITHIN one instance are still only ever read once.
-    // Sorted ascending by Document Type, then Image File Name, matching the single-instance
-    // ordering this always used before consolidation existed. Each returned item carries which
-    // record actually owns it (OwnerRecordId - always that instance's representative), so a
-    // correction later resolves back to the correct instance without ever crossing into another.
+    // representative DocumentsJson per distinct EntryNumbersCsv value found in the group (the
+    // lowest-Id sibling carrying that value - every other sibling sharing it is guaranteed to carry
+    // an identical copy, so only the representative's is ever parsed), UNIONED across every
+    // distinct EntryNumbersCsv value present - never just the single opened record's own value.
+    // Different values' document sets are combined, never overwritten or concatenated as raw JSON;
+    // identical documents repeated across sibling rows sharing ONE EntryNumbersCsv value are still
+    // only ever read once. Sorted ascending by Document Type, then Image File Name, matching the
+    // single-instance ordering this always used before consolidation existed. Each returned item
+    // carries which record actually owns it (OwnerRecordId - always that value's representative),
+    // so a correction later resolves back to the correct instance without ever crossing into
+    // another EntryNumbersCsv value's own, distinct document set.
     private static List<(DocumentJsonItem Item, int OwnerRecordId)> BuildCombinedDocuments(List<ManualValidationRequest> group)
     {
         var combined = new List<(DocumentJsonItem Item, int OwnerRecordId)>();
@@ -1689,7 +1746,7 @@ public class ManualValidationService : IManualValidationService
             DocumentName = x.Item.DocumentName,
             RenamedFileName = x.Item.RenamedFileName,
             CanChangeDocumentType = IsOthersEligible(x.Item),
-            IsDuplicate = x.Item.Duplicate == 1,
+            IsDuplicate = x.Item.IsDuplicate == 1,
         }).ToArray();
 
     // Raw parse of one row's own DocumentsJson - {documentId, documentTypeCode, documentName,
@@ -1701,7 +1758,66 @@ public class ManualValidationService : IManualValidationService
             return [];
         }
 
-        return JsonSerializer.Deserialize<List<DocumentJsonItem>>(documentsJson, JsonOptions) ?? [];
+        var items = JsonSerializer.Deserialize<List<DocumentJsonItem>>(documentsJson, JsonOptions) ?? [];
+
+        // Recovers a record still carrying the OLD "duplicate" key (every row this app itself wrote
+        // between 2026-11-30 and the 2026-12-05 IsDuplicate rename, plus any external producer still
+        // using that name) - IsDuplicate itself binds only to "isDuplicate" now, so a record with
+        // nothing under that name but something under the old "duplicate" name would otherwise
+        // silently look un-flagged. Consumed (and removed from ExtensionData, so it doesn't linger
+        // as dead weight once this item is next re-serialized under the current IsDuplicate shape)
+        // only when IsDuplicate itself came back null - a genuinely present IsDuplicate value is
+        // always authoritative and is never second-guessed by a leftover legacy key.
+        foreach (var item in items)
+        {
+            if (item.IsDuplicate is not null || item.ExtensionData is null)
+            {
+                continue;
+            }
+
+            if (item.ExtensionData.Remove("duplicate", out var legacyValue))
+            {
+                item.IsDuplicate = ParseLegacyDuplicateFlag(legacyValue);
+            }
+        }
+
+        return items;
+    }
+
+    // Mirrors FlexibleDuplicateFlagConverter.Read's own tolerance (current int, legacy yes/no
+    // string, or a bare bool) against an already-parsed JsonElement instead of a raw
+    // Utf8JsonReader - used solely by ParseDocumentItems' legacy "duplicate" key recovery above.
+    private static int? ParseLegacyDuplicateFlag(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Number:
+                return element.TryGetInt32(out var number) ? number : null;
+            case JsonValueKind.True:
+                return 1;
+            case JsonValueKind.False:
+                return 0;
+            case JsonValueKind.String:
+                var text = element.GetString();
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    return null;
+                }
+
+                if (int.TryParse(text, out var parsed))
+                {
+                    return parsed;
+                }
+
+                return text.Trim().ToLowerInvariant() switch
+                {
+                    "yes" or "y" or "true" => 1,
+                    "no" or "n" or "false" => 0,
+                    _ => null,
+                };
+            default:
+                return null;
+        }
     }
 
     // The last 4 path segments of ImagePath (RD Code / Entry Folder / Document Type Folder /
@@ -1771,6 +1887,18 @@ public class ManualValidationService : IManualValidationService
         // combination's MigrationDocuments, while leaving them in this JSON and in
         // MigrationRecord.DocumentJson's own verbatim copy untouched.
         //
+        // Renamed Duplicate -> IsDuplicate (2026-12-05, client request) - JSON key changes from
+        // "duplicate" to "isDuplicate" accordingly. This happens to collide with the name of the
+        // OLDEST legacy shape (the 2026-10-08..2026-11-20 "isDuplicate" yes/no string - see
+        // ExtensionData's own comment below) - a record still carrying that oldest shape now binds
+        // straight to this property instead of falling into ExtensionData unread, which is a
+        // harmless improvement (it was never read as authoritative before, now it correctly is).
+        // The real risk is the OTHER direction: any record already written under the OLD "duplicate"
+        // key (either by this app itself between 2026-11-30 and 2026-12-05, or by the external
+        // producer using that same key) would silently stop binding and appear un-flagged - see
+        // ParseDocumentItems' own fallback immediately after deserializing, which recovers a
+        // leftover "duplicate" key from ExtensionData when IsDuplicate itself came back null.
+        //
         // [JsonConverter] (2026-12-04): confirmed in real production data (ManualValidationRequests
         // .Id 13) that a record whose DocumentsJson predates the 2026-11-30 int-typed version can
         // still carry the OLD "yes"/"no" string here - this app never writes DocumentsJson itself
@@ -1780,22 +1908,22 @@ public class ManualValidationService : IManualValidationService
         // - FlexibleDuplicateFlagConverter accepts the legacy string (or a bare bool, just in case)
         // alongside the current int, instead of throwing.
         [JsonConverter(typeof(FlexibleDuplicateFlagConverter))]
-        public int? Duplicate { get; set; }
+        public int? IsDuplicate { get; set; }
 
-        // Every DocumentsJson property not modeled above (e.g. titleNumber, plan, block, lot, and
-        // any legacy "isDuplicate" yes/no value from the 2026-10-08..2026-11-20 window, which is a
-        // different property from Duplicate above and is never read as authoritative) - captured
-        // here purely so re-serializing this item (ApplyDocumentTypeChanges,
+        // Every DocumentsJson property not modeled above (e.g. titleNumber, plan, block, lot) -
+        // captured here purely so re-serializing this item (ApplyDocumentTypeChanges,
         // SetDocumentDuplicateFlagAsync, ApplyDocumentRenames) round-trips them unchanged instead
-        // of silently dropping them; nothing in this service ever reads or writes through this bag
-        // directly.
+        // of silently dropping them. One exception: a leftover "duplicate" key (the property's OWN
+        // name before the 2026-12-05 IsDuplicate rename) lands here too - see ParseDocumentItems'
+        // own fallback immediately below, which is the one place this service does read out of this
+        // bag directly, specifically to recover that one legacy key.
         [JsonExtensionData]
         public Dictionary<string, JsonElement>? ExtensionData { get; set; }
     }
 
     // Reads Duplicate as whatever shape the external producer actually sent (current int 0/1,
     // legacy "yes"/"no" string, or a bare JSON bool) instead of crashing on anything but a clean
-    // int - see DocumentJsonItem.Duplicate's own comment for the real-world example that forced
+    // int - see DocumentJsonItem.IsDuplicate's own comment for the real-world example that forced
     // this. Always WRITES back as a plain int, so re-serializing a corrected item (Save,
     // SetDocumentDuplicateFlagAsync, etc.) normalizes a legacy string to the current shape going
     // forward instead of preserving it.
