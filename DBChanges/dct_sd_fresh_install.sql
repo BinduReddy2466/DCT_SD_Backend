@@ -374,8 +374,26 @@ BEGIN
         -- must never change this column, so a retried/corrected row never splits away from its own
         -- batch.
         MigrationBatchId              UNIQUEIDENTIFIER NULL,
+        -- Moved back from MigrationRecordInstances 2026-12-06 (MigrationRecordInstances tier
+        -- removed - a single combined API call is made per record per attempt regardless of how
+        -- many distinct EntryNumbersCsv sub-groups it contains, so one set of lifecycle fields per
+        -- record is sufficient; see MigrationRecordTitles.EntryNumbersCsv/
+        -- MigrationDocuments.EntryNumbersCsv for the per-sub-group attribution that used to live on
+        -- the now-removed MigrationRecordInstances row).
+        ProcessingStatus              NVARCHAR(20)     NULL,
+        AttemptCount                  INT              NOT NULL CONSTRAINT DF_MigrationRecords_AttemptCount DEFAULT ((0)),
+        ProcessingStartedAt           DATETIME2        NULL,
+        ProcessingCompletedAt         DATETIME2        NULL,
+        LastAttemptAt                 DATETIME2        NULL,
+        LastFailureReason             NVARCHAR(500)    NULL,
+        TargetSystemActivationStatus  NVARCHAR(20)     NULL,
+        MigratedToRdName              NVARCHAR(150)    NULL,
+        -- Holds the union of every submission sub-group's own verbatim source JSON, keyed by
+        -- EntryNumbersCsv ("" for NULL) - see Helpers/MigrationRecordDocumentJsonHelper.cs.
+        Document_Json                 NVARCHAR(MAX)    NULL,
         CONSTRAINT PK_MigrationRecords PRIMARY KEY (Id),
-        CONSTRAINT CK_MigrationRecords_ApiResponseJson CHECK (ApiResponseJson IS NULL OR ISJSON(ApiResponseJson) = 1)
+        CONSTRAINT CK_MigrationRecords_ApiResponseJson CHECK (ApiResponseJson IS NULL OR ISJSON(ApiResponseJson) = 1),
+        CONSTRAINT CK_MigrationRecords_DocumentJson CHECK (Document_Json IS NULL OR ISJSON(Document_Json) = 1)
     );
 END;
 GO
@@ -385,66 +403,32 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_01' A
     CREATE NONCLUSTERED INDEX IX_MigrationRecords_01 ON dbo.MigrationRecords (MigrationDate);
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_05' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
     CREATE NONCLUSTERED INDEX IX_MigrationRecords_05 ON dbo.MigrationRecords (RdCode, RangeEntryNumber, MigrationBatchId);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_ProcessingStatus' AND object_id = OBJECT_ID('dbo.MigrationRecords'))
+    CREATE NONCLUSTERED INDEX IX_MigrationRecords_ProcessingStatus ON dbo.MigrationRecords (ProcessingStatus);
 GO
 
 /* =============================================================================
-   SECTION 8A - MigrationRecordInstances (depends on MigrationRecords)
-   ============================================================================= */
-IF OBJECT_ID('dbo.MigrationRecordInstances', 'U') IS NULL
-BEGIN
-    CREATE TABLE dbo.MigrationRecordInstances
-    (
-        Id                           INT IDENTITY(1,1) NOT NULL,
-        MigrationRecordId            INT               NOT NULL,
-        -- One row per distinct EntryNumbersCsv "processing instance" within one MigrationRecords
-        -- submission - usually exactly one, but two Title Sequences under the same Entry Number
-        -- can genuinely carry different supporting documents when they come from different OCR/
-        -- Manual Validation processing instances (client bug report, 2026-12-05).
-        EntryNumbersCsv              NVARCHAR(200)     NULL,
-        ProcessingStatus             NVARCHAR(20)      NULL,
-        AttemptCount                 INT               NOT NULL CONSTRAINT DF_MigrationRecordInstances_AttemptCount DEFAULT ((0)),
-        ProcessingStartedAt          DATETIME2         NULL,
-        ProcessingCompletedAt        DATETIME2         NULL,
-        LastAttemptAt                DATETIME2         NULL,
-        LastFailureReason            NVARCHAR(500)     NULL,
-        TargetSystemActivationStatus NVARCHAR(20)      NULL,
-        MigratedToRdName             NVARCHAR(150)     NULL,
-        -- This instance's own supporting-document information - the original DocumentsJson copied
-        -- verbatim from whichever sibling ManualValidationRequest/OcrExtractionRecord this instance
-        -- came from, then merged with the SD Auto Conversion API's own response under a separate
-        -- "apiResponse" property once called (see MigrationService.SyncDocumentJsonFromDocuments /
-        -- MergeDocumentJsonWithApiResponse). Must stay a verbatim-seeded copy, never be rebuilt
-        -- purely from MigrationDocuments rows - a document flagged isDuplicate in the source JSON
-        -- never gets its own MigrationDocuments row, so rebuilding from scratch would lose it.
-        Document_Json                NVARCHAR(MAX)     NULL,
-        CONSTRAINT PK_MigrationRecordInstances PRIMARY KEY (Id),
-        CONSTRAINT FK_MigrationRecordInstances_01 FOREIGN KEY (MigrationRecordId) REFERENCES dbo.MigrationRecords (Id),
-        CONSTRAINT CK_MigrationRecordInstances_DocumentJson CHECK (Document_Json IS NULL OR ISJSON(Document_Json) = 1)
-    );
-END;
-GO
-
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UK_MigrationRecordInstances_01' AND object_id = OBJECT_ID('dbo.MigrationRecordInstances'))
-    CREATE UNIQUE NONCLUSTERED INDEX UK_MigrationRecordInstances_01 ON dbo.MigrationRecordInstances (MigrationRecordId, EntryNumbersCsv);
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordInstances_01' AND object_id = OBJECT_ID('dbo.MigrationRecordInstances'))
-    CREATE NONCLUSTERED INDEX IX_MigrationRecordInstances_01 ON dbo.MigrationRecordInstances (ProcessingStatus);
-GO
-
-/* =============================================================================
-   SECTION 8B - MigrationRecordTitles (depends on MigrationRecordInstances, OcrExtractionRecords)
+   SECTION 8B - MigrationRecordTitles (depends on MigrationRecords, OcrExtractionRecords)
    ============================================================================= */
 IF OBJECT_ID('dbo.MigrationRecordTitles', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.MigrationRecordTitles
     (
         Id                          INT IDENTITY(1,1) NOT NULL,
-        MigrationRecordInstanceId   INT               NOT NULL,
+        MigrationRecordId           INT               NOT NULL,
         RequestNumber               NVARCHAR(30)      NOT NULL,
         -- Denormalized from the owning MigrationRecord's own RangeEntryNumber at creation time -
         -- needed so UK_MigrationRecordTitles_01 below can be a real, single-table DB constraint,
         -- directly mirroring the old UK_MigrationRecords_01 that used to enforce this same
         -- uniqueness before TitleSequence moved off MigrationRecords.
         RangeEntryNumber            NVARCHAR(200)     NOT NULL,
+        -- Added 2026-12-06 (MigrationRecordInstances removal): which distinct submission sub-group
+        -- (within one MigrationRecords row) this title's own documents belong to - usually the same
+        -- value across every sibling Title under one Entry Number, but two Title Sequences can
+        -- genuinely carry different supporting documents when they come from different OCR/Manual
+        -- Validation processing instances (client bug report, 2026-12-05). Verbatim/unsplit, never
+        -- re-derived from EntryNumberRange - see ManualValidationService's own comment on this.
+        EntryNumbersCsv             NVARCHAR(200)     NULL,
         OcrExtractionRecordId       INT               NULL,
         Title                       NVARCHAR(50)      NULL,
         TitleType                   INT               NULL,
@@ -458,7 +442,7 @@ BEGIN
         -- already played on MigrationRecords before this redesign.
         MigrationStatus             NVARCHAR(50)      NULL,
         CONSTRAINT PK_MigrationRecordTitles PRIMARY KEY (Id),
-        CONSTRAINT FK_MigrationRecordTitles_01 FOREIGN KEY (MigrationRecordInstanceId) REFERENCES dbo.MigrationRecordInstances (Id),
+        CONSTRAINT FK_MigrationRecordTitles_01 FOREIGN KEY (MigrationRecordId) REFERENCES dbo.MigrationRecords (Id),
         CONSTRAINT FK_MigrationRecordTitles_02 FOREIGN KEY (OcrExtractionRecordId) REFERENCES dbo.OcrExtractionRecords (Id)
     );
 END;
@@ -473,23 +457,24 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordTitles_
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordTitles_02' AND object_id = OBJECT_ID('dbo.MigrationRecordTitles'))
     CREATE NONCLUSTERED INDEX IX_MigrationRecordTitles_02 ON dbo.MigrationRecordTitles (OcrExtractionRecordId);
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordTitles_03' AND object_id = OBJECT_ID('dbo.MigrationRecordTitles'))
-    CREATE NONCLUSTERED INDEX IX_MigrationRecordTitles_03 ON dbo.MigrationRecordTitles (MigrationRecordInstanceId);
+    CREATE NONCLUSTERED INDEX IX_MigrationRecordTitles_03 ON dbo.MigrationRecordTitles (MigrationRecordId);
 GO
 
 /* =============================================================================
-   SECTION 9 - MigrationDocuments (depends on MigrationRecordInstances, CodeLookups)
+   SECTION 9 - MigrationDocuments (depends on MigrationRecords, CodeLookups)
    ============================================================================= */
 IF OBJECT_ID('dbo.MigrationDocuments', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.MigrationDocuments
     (
         Id                   INT IDENTITY(1,1) NOT NULL,
-        -- Redesigned 2026-12-05 (client requirement): points at the owning processing instance
-        -- (one per distinct EntryNumbersCsv within a MigrationRecords submission), not directly at
-        -- MigrationRecords - see MigrationRecordInstances above. A brand-new database never has the
-        -- old MigrationRecordId column at all; an existing database keeps it temporarily (see the
-        -- catch-up block below) until DBChanges/backfill_migration_record_titles.sql has run.
-        MigrationRecordInstanceId INT          NOT NULL,
+        MigrationRecordId    INT          NOT NULL,
+        -- Added 2026-12-06 (MigrationRecordInstances removal): which distinct submission sub-group
+        -- (within one MigrationRecords row) this document belongs to - see
+        -- MigrationRecordTitles.EntryNumbersCsv's own comment for the same attribution at the
+        -- Title level. Part of UK_MigrationDocuments_01 below so documents from two different
+        -- sub-groups under the same record never collide on FileNameHash.
+        EntryNumbersCsv      NVARCHAR(200)     NULL,
         CodeLookupId         INT               NULL,
         DocumentName         NVARCHAR(MAX)     NOT NULL,
         FileName             NVARCHAR(MAX)     NOT NULL,
@@ -534,21 +519,21 @@ BEGIN
         -- source) untouched, purely for traceability.
         StagedImagePath      NVARCHAR(500)     NULL,
         CONSTRAINT PK_MigrationDocuments PRIMARY KEY (Id),
-        CONSTRAINT FK_MigrationDocuments_01 FOREIGN KEY (MigrationRecordInstanceId) REFERENCES dbo.MigrationRecordInstances (Id),
+        CONSTRAINT FK_MigrationDocuments_01 FOREIGN KEY (MigrationRecordId) REFERENCES dbo.MigrationRecords (Id),
         CONSTRAINT FK_MigrationDocuments_02 FOREIGN KEY (CodeLookupId) REFERENCES dbo.CodeLookups (Id),
         -- Safe to declare inline here: a brand-new database has zero pre-existing rows, so there is
         -- no NULL-collision risk. An existing database gets the equivalent index a different way -
-        -- see the redesign catch-up block and DBChanges/backfill_migration_record_titles.sql below.
-        CONSTRAINT UK_MigrationDocuments_01 UNIQUE (MigrationRecordInstanceId, FileNameHash)
+        -- see the redesign catch-up block and DBChanges/two_tier_collapse_backfill.sql below.
+        CONSTRAINT UK_MigrationDocuments_01 UNIQUE (MigrationRecordId, EntryNumbersCsv, FileNameHash)
     );
 END;
 GO
 
 -- Indexed on a SHA2_256 hash of FileName, not the raw column: FileName is NVARCHAR(MAX)
 -- (column-size guideline), which cannot be an index key. No current application query
--- filters by FileName. IX_MigrationDocuments_03 supports MigrationRecordInstanceId lookups.
+-- filters by FileName. IX_MigrationDocuments_03 supports MigrationRecordId lookups.
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationDocuments_03' AND object_id = OBJECT_ID('dbo.MigrationDocuments'))
-    CREATE NONCLUSTERED INDEX IX_MigrationDocuments_03 ON dbo.MigrationDocuments (MigrationRecordInstanceId);
+    CREATE NONCLUSTERED INDEX IX_MigrationDocuments_03 ON dbo.MigrationDocuments (MigrationRecordId);
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationDocuments_02' AND object_id = OBJECT_ID('dbo.MigrationDocuments'))
     CREATE NONCLUSTERED INDEX IX_MigrationDocuments_02 ON dbo.MigrationDocuments (CodeLookupId);
 GO
@@ -917,7 +902,6 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.OcrExtractionRecords       TO [DCTSD
 GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.CodeLookups                TO [DCTSDUser];
 GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.ManualValidationRequests   TO [DCTSDUser];
 GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.MigrationRecords           TO [DCTSDUser];
-GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.MigrationRecordInstances   TO [DCTSDUser];
 GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.MigrationRecordTitles      TO [DCTSDUser];
 GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.MigrationDocuments         TO [DCTSDUser];
 GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.EmptyFolderRecords         TO [DCTSDUser];
@@ -2189,18 +2173,19 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecords_Hist_
     CREATE NONCLUSTERED INDEX IX_MigrationRecords_Hist_03 ON dbo.MigrationRecords_Hist (Hist_RefNo);
 GO
 
--- Redesigned 2026-12-05: the trigger column lists below only cover MigrationRecords' NEW, trimmed
--- column set (see the redesign catch-up block in SECTION 8 above) - the legacy columns
--- (RequestNumber, OcrExtractionRecordId, EntryNumbersCsv, Title, TitleType, Plan, Block, Lot,
--- TitleSequence, MigratedToRdName, MigrationStatus, ProcessingStatus, AttemptCount,
--- ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason,
--- TargetSystemActivationStatus, TitleTargetSystemValidation, Document_Json) still physically exist
--- on an existing database's MigrationRecords table (kept for the backfill script to read) but are
--- intentionally no longer captured here, since this trigger must also run on a brand-new database
--- where those columns were never created - referencing them here would break trigger creation on a
--- brand-new database. MigrationRecords_Log/_Hist keep their own copies of all those old columns
--- (harmless, simply left NULL by every row inserted from here on); a follow-up cleanup script can
--- drop them from _Log/_Hist too once the legacy base-table columns are finally dropped.
+-- Redesigned 2026-12-05, then 2026-12-06 (MigrationRecordInstances removal): the trigger column
+-- lists below cover MigrationRecords' current column set, including ProcessingStatus/AttemptCount/
+-- ProcessingStartedAt/ProcessingCompletedAt/LastAttemptAt/LastFailureReason/
+-- TargetSystemActivationStatus/MigratedToRdName/Document_Json, which moved onto
+-- MigrationRecordInstances on 2026-12-05 (omitted here between 2026-12-05 and 2026-12-06) and back
+-- onto this table once that tier was removed. The Title-level legacy columns (RequestNumber,
+-- OcrExtractionRecordId, EntryNumbersCsv, Title, TitleType, Plan, Block, Lot, TitleSequence,
+-- MigrationStatus, TitleTargetSystemValidation) still physically exist on an existing database's
+-- MigrationRecords table (kept for the backfill script to read) but are intentionally not captured
+-- here, since this trigger must also run on a brand-new database where those columns were never
+-- created. MigrationRecords_Log/_Hist keep their own copies of all those old columns (harmless,
+-- simply left NULL by every row inserted from here on); a follow-up cleanup script can drop them
+-- from _Log/_Hist too once the legacy base-table columns are finally dropped.
 -- Hist_RefNo switches from RequestNumber (moved to MigrationRecordTitles) to RdCode/RangeEntryNumber
 -- - the natural identifier for what a MigrationRecords row now represents (one Entry Number
 -- submission), per MigrationRecordTitles' own Hist_RefNo using RequestNumber instead (see below).
@@ -2216,8 +2201,8 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
-    SELECT @UserId, @IPAddr, ''I'', i.Id, i.MigrationDate, i.RdCode, i.RdName, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.RangeEntryNumber, i.EntryNumberRangeCsv, i.MigrationBatchId FROM inserted i;
+    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
+    SELECT @UserId, @IPAddr, ''I'', i.Id, i.MigrationDate, i.RdCode, i.RdName, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.RangeEntryNumber, i.EntryNumberRangeCsv, i.MigrationBatchId, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.TargetSystemActivationStatus, i.MigratedToRdName, i.Document_Json FROM inserted i;
 END
 ');
 GO
@@ -2230,14 +2215,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
-    SELECT @UserId, @IPAddr, ''U'', i.Id, i.MigrationDate, i.RdCode, i.RdName, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.RangeEntryNumber, i.EntryNumberRangeCsv, i.MigrationBatchId FROM inserted i;
+    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
+    SELECT @UserId, @IPAddr, ''U'', i.Id, i.MigrationDate, i.RdCode, i.RdName, i.SdStatus, i.MigrationType, i.ProcessedByUserId, i.ProcessedByUsername, i.ApiResponseJson, i.ApiResponseAt, i.TargetSystemValidation, i.RangeEntryNumber, i.EntryNumberRangeCsv, i.MigrationBatchId, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.TargetSystemActivationStatus, i.MigratedToRdName, i.Document_Json FROM inserted i;
 
-    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
+    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
     SELECT @UserId, @IPAddr, LEFT(CONCAT(i.RdCode, N''/'', i.RangeEntryNumber), 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            (SELECT i2.* FROM inserted i2 WHERE i2.Id = i.Id FOR JSON AUTO),
-           d.Id, d.MigrationDate, d.RdCode, d.RdName, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId
+           d.Id, d.MigrationDate, d.RdCode, d.RdName, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.TargetSystemActivationStatus, d.MigratedToRdName, d.Document_Json
     FROM inserted i JOIN deleted d ON i.Id = d.Id;
 END
 ');
@@ -2251,14 +2236,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
-    SELECT @UserId, @IPAddr, ''D'', d.Id, d.MigrationDate, d.RdCode, d.RdName, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId FROM deleted d;
+    INSERT INTO dbo.MigrationRecords_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
+    SELECT @UserId, @IPAddr, ''D'', d.Id, d.MigrationDate, d.RdCode, d.RdName, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.TargetSystemActivationStatus, d.MigratedToRdName, d.Document_Json FROM deleted d;
 
-    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId)
+    INSERT INTO dbo.MigrationRecords_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationDate, RdCode, RdName, SdStatus, MigrationType, ProcessedByUserId, ProcessedByUsername, ApiResponseJson, ApiResponseAt, TargetSystemValidation, RangeEntryNumber, EntryNumberRangeCsv, MigrationBatchId, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
     SELECT @UserId, @IPAddr, LEFT(CONCAT(d.RdCode, N''/'', d.RangeEntryNumber), 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            NULL,
-           d.Id, d.MigrationDate, d.RdCode, d.RdName, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId
+           d.Id, d.MigrationDate, d.RdCode, d.RdName, d.SdStatus, d.MigrationType, d.ProcessedByUserId, d.ProcessedByUsername, d.ApiResponseJson, d.ApiResponseAt, d.TargetSystemValidation, d.RangeEntryNumber, d.EntryNumberRangeCsv, d.MigrationBatchId, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.TargetSystemActivationStatus, d.MigratedToRdName, d.Document_Json
     FROM deleted d;
 END
 ');
@@ -2280,6 +2265,8 @@ BEGIN
         Log_Activity  NVARCHAR(1)   NOT NULL,
         Id            INT           NULL,
         MigrationRecordInstanceId INT NULL,
+        MigrationRecordId INT NULL,
+        EntryNumbersCsv NVARCHAR(200) NULL,
         CodeLookupId INT NULL,
         DocumentName NVARCHAR(MAX) NULL,
         FileName NVARCHAR(MAX) NULL,
@@ -2323,6 +2310,8 @@ BEGIN
         NewValuesJson  NVARCHAR(MAX) NULL CONSTRAINT CK_MigrationDocuments_Hist_New CHECK (NewValuesJson IS NULL OR ISJSON(NewValuesJson) = 1),
         Id             INT           NULL,
         MigrationRecordInstanceId INT NULL,
+        MigrationRecordId INT NULL,
+        EntryNumbersCsv NVARCHAR(200) NULL,
         CodeLookupId INT NULL,
         DocumentName NVARCHAR(MAX) NULL,
         FileName NVARCHAR(MAX) NULL,
@@ -2355,11 +2344,12 @@ GO
 
 -- Changed 2026-12-01 to the same "drop and recreate unconditionally" pattern MigrationRecords'
 -- own triggers already use, needed now so WasOriginallyOthers is actually captured going forward.
--- Redesigned 2026-12-05: MigrationRecordId -> MigrationRecordInstanceId (see SECTION 9 above) - the
--- legacy MigrationRecordId column, still physically present on an existing database for the
--- backfill script to read, is intentionally no longer captured here (same reasoning as
--- MigrationRecords' own triggers above: this trigger must also run on a brand-new database, which
--- never has that column at all).
+-- Redesigned 2026-12-05: MigrationRecordId -> MigrationRecordInstanceId, then 2026-12-06
+-- (MigrationRecordInstances removal): MigrationRecordInstanceId -> MigrationRecordId +
+-- EntryNumbersCsv (see SECTION 9 above) - the legacy MigrationRecordInstanceId column, still
+-- physically present on an existing database for the backfill script to read, is intentionally no
+-- longer captured here (same reasoning as MigrationRecords' own triggers above: this trigger must
+-- also run on a brand-new database, which never has that column at all).
 IF OBJECT_ID('dbo.trg_MigrationDocuments_I', 'TR') IS NOT NULL DROP TRIGGER dbo.trg_MigrationDocuments_I;
 EXEC('
 CREATE TRIGGER dbo.trg_MigrationDocuments_I ON dbo.MigrationDocuments AFTER INSERT AS
@@ -2368,8 +2358,8 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationDocuments_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordInstanceId, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
-    SELECT @UserId, @IPAddr, ''I'', i.Id, i.MigrationRecordInstanceId, i.CodeLookupId, i.DocumentName, i.FileName, i.Status, i.ExistingFileName, i.PerformedByUserId, i.PerformedByUsername, i.ActionDate, i.DestinationPath, i.SizeBytes, i.Sequence, i.SourceImagePath, i.ReasonForFailing, i.TargetSystemValidation, i.WasOriginallyOthers, i.StagedImagePath FROM inserted i;
+    INSERT INTO dbo.MigrationDocuments_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
+    SELECT @UserId, @IPAddr, ''I'', i.Id, i.MigrationRecordId, i.EntryNumbersCsv, i.CodeLookupId, i.DocumentName, i.FileName, i.Status, i.ExistingFileName, i.PerformedByUserId, i.PerformedByUsername, i.ActionDate, i.DestinationPath, i.SizeBytes, i.Sequence, i.SourceImagePath, i.ReasonForFailing, i.TargetSystemValidation, i.WasOriginallyOthers, i.StagedImagePath FROM inserted i;
 END
 ');
 GO
@@ -2382,14 +2372,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationDocuments_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordInstanceId, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
-    SELECT @UserId, @IPAddr, ''U'', i.Id, i.MigrationRecordInstanceId, i.CodeLookupId, i.DocumentName, i.FileName, i.Status, i.ExistingFileName, i.PerformedByUserId, i.PerformedByUsername, i.ActionDate, i.DestinationPath, i.SizeBytes, i.Sequence, i.SourceImagePath, i.ReasonForFailing, i.TargetSystemValidation, i.WasOriginallyOthers, i.StagedImagePath FROM inserted i;
+    INSERT INTO dbo.MigrationDocuments_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
+    SELECT @UserId, @IPAddr, ''U'', i.Id, i.MigrationRecordId, i.EntryNumbersCsv, i.CodeLookupId, i.DocumentName, i.FileName, i.Status, i.ExistingFileName, i.PerformedByUserId, i.PerformedByUsername, i.ActionDate, i.DestinationPath, i.SizeBytes, i.Sequence, i.SourceImagePath, i.ReasonForFailing, i.TargetSystemValidation, i.WasOriginallyOthers, i.StagedImagePath FROM inserted i;
 
-    INSERT INTO dbo.MigrationDocuments_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordInstanceId, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
+    INSERT INTO dbo.MigrationDocuments_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordId, EntryNumbersCsv, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
     SELECT @UserId, @IPAddr, LEFT(i.FileName, 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            (SELECT i2.* FROM inserted i2 WHERE i2.Id = i.Id FOR JSON AUTO),
-           d.Id, d.MigrationRecordInstanceId, d.CodeLookupId, d.DocumentName, d.FileName, d.Status, d.ExistingFileName, d.PerformedByUserId, d.PerformedByUsername, d.ActionDate, d.DestinationPath, d.SizeBytes, d.Sequence, d.SourceImagePath, d.ReasonForFailing, d.TargetSystemValidation, d.WasOriginallyOthers, d.StagedImagePath
+           d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.CodeLookupId, d.DocumentName, d.FileName, d.Status, d.ExistingFileName, d.PerformedByUserId, d.PerformedByUsername, d.ActionDate, d.DestinationPath, d.SizeBytes, d.Sequence, d.SourceImagePath, d.ReasonForFailing, d.TargetSystemValidation, d.WasOriginallyOthers, d.StagedImagePath
     FROM inserted i JOIN deleted d ON i.Id = d.Id;
 END
 ');
@@ -2403,143 +2393,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationDocuments_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordInstanceId, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
-    SELECT @UserId, @IPAddr, ''D'', d.Id, d.MigrationRecordInstanceId, d.CodeLookupId, d.DocumentName, d.FileName, d.Status, d.ExistingFileName, d.PerformedByUserId, d.PerformedByUsername, d.ActionDate, d.DestinationPath, d.SizeBytes, d.Sequence, d.SourceImagePath, d.ReasonForFailing, d.TargetSystemValidation, d.WasOriginallyOthers, d.StagedImagePath FROM deleted d;
+    INSERT INTO dbo.MigrationDocuments_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
+    SELECT @UserId, @IPAddr, ''D'', d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.CodeLookupId, d.DocumentName, d.FileName, d.Status, d.ExistingFileName, d.PerformedByUserId, d.PerformedByUsername, d.ActionDate, d.DestinationPath, d.SizeBytes, d.Sequence, d.SourceImagePath, d.ReasonForFailing, d.TargetSystemValidation, d.WasOriginallyOthers, d.StagedImagePath FROM deleted d;
 
-    INSERT INTO dbo.MigrationDocuments_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordInstanceId, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
+    INSERT INTO dbo.MigrationDocuments_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordId, EntryNumbersCsv, CodeLookupId, DocumentName, FileName, Status, ExistingFileName, PerformedByUserId, PerformedByUsername, ActionDate, DestinationPath, SizeBytes, Sequence, SourceImagePath, ReasonForFailing, TargetSystemValidation, WasOriginallyOthers, StagedImagePath)
     SELECT @UserId, @IPAddr, LEFT(d.FileName, 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            NULL,
-           d.Id, d.MigrationRecordInstanceId, d.CodeLookupId, d.DocumentName, d.FileName, d.Status, d.ExistingFileName, d.PerformedByUserId, d.PerformedByUsername, d.ActionDate, d.DestinationPath, d.SizeBytes, d.Sequence, d.SourceImagePath, d.ReasonForFailing, d.TargetSystemValidation, d.WasOriginallyOthers, d.StagedImagePath
-    FROM deleted d;
-END
-');
-GO
-
--------------------------------------------------------------------------------
--- MigrationRecordInstances
--------------------------------------------------------------------------------
-IF OBJECT_ID('dbo.MigrationRecordInstances_Log', 'U') IS NULL
-BEGIN
-    CREATE TABLE dbo.MigrationRecordInstances_Log
-    (
-        Log_ID        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_MigrationRecordInstances_Log PRIMARY KEY,
-        Log_UserID    NVARCHAR(50)  NOT NULL,
-        Log_AppName   NVARCHAR(30)  NULL CONSTRAINT DF_MigrationRecordInstances_Log_AppName DEFAULT (dbo.ufn_GetAppName()),
-        Log_IPAddr    NVARCHAR(64)  NULL CONSTRAINT DF_MigrationRecordInstances_Log_IPAddr DEFAULT (dbo.ufn_GetIPAddress()),
-        Log_HostName  NVARCHAR(30)  NULL CONSTRAINT DF_MigrationRecordInstances_Log_HostName DEFAULT (dbo.ufn_GetHostName()),
-        Log_Date      DATETIME2     NOT NULL CONSTRAINT DF_MigrationRecordInstances_Log_Date DEFAULT (SYSUTCDATETIME()),
-        Log_Activity  NVARCHAR(1)   NOT NULL,
-        Id            INT           NULL,
-        MigrationRecordId INT NULL,
-        EntryNumbersCsv NVARCHAR(200) NULL,
-        ProcessingStatus NVARCHAR(20) NULL,
-        AttemptCount INT NULL,
-        ProcessingStartedAt DATETIME2 NULL,
-        ProcessingCompletedAt DATETIME2 NULL,
-        LastAttemptAt DATETIME2 NULL,
-        LastFailureReason NVARCHAR(500) NULL,
-        TargetSystemActivationStatus NVARCHAR(20) NULL,
-        MigratedToRdName NVARCHAR(150) NULL,
-        Document_Json NVARCHAR(MAX) NULL
-    );
-END;
-GO
-
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordInstances_Log_01' AND object_id = OBJECT_ID('dbo.MigrationRecordInstances_Log'))
-    CREATE NONCLUSTERED INDEX IX_MigrationRecordInstances_Log_01 ON dbo.MigrationRecordInstances_Log (Id);
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordInstances_Log_02' AND object_id = OBJECT_ID('dbo.MigrationRecordInstances_Log'))
-    CREATE NONCLUSTERED INDEX IX_MigrationRecordInstances_Log_02 ON dbo.MigrationRecordInstances_Log (Log_Date, Log_UserID);
-GO
-
-IF OBJECT_ID('dbo.MigrationRecordInstances_Hist', 'U') IS NULL
-BEGIN
-    CREATE TABLE dbo.MigrationRecordInstances_Hist
-    (
-        Hist_ID        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_MigrationRecordInstances_Hist PRIMARY KEY,
-        Hist_UserID    NVARCHAR(50)  NOT NULL,
-        Hist_AppName   NVARCHAR(30)  NULL CONSTRAINT DF_MigrationRecordInstances_Hist_AppName DEFAULT (dbo.ufn_GetAppName()),
-        Hist_IPAddr    NVARCHAR(64)  NULL CONSTRAINT DF_MigrationRecordInstances_Hist_IPAddr DEFAULT (dbo.ufn_GetIPAddress()),
-        Hist_HostName  NVARCHAR(30)  NULL CONSTRAINT DF_MigrationRecordInstances_Hist_HostName DEFAULT (dbo.ufn_GetHostName()),
-        Hist_Date      DATETIME2     NOT NULL CONSTRAINT DF_MigrationRecordInstances_Hist_Date DEFAULT (SYSUTCDATETIME()),
-        Hist_RefNo     NVARCHAR(50)  NULL,
-        OldValuesJson  NVARCHAR(MAX) NULL CONSTRAINT CK_MigrationRecordInstances_Hist_Old CHECK (OldValuesJson IS NULL OR ISJSON(OldValuesJson) = 1),
-        NewValuesJson  NVARCHAR(MAX) NULL CONSTRAINT CK_MigrationRecordInstances_Hist_New CHECK (NewValuesJson IS NULL OR ISJSON(NewValuesJson) = 1),
-        Id             INT           NULL,
-        MigrationRecordId INT NULL,
-        EntryNumbersCsv NVARCHAR(200) NULL,
-        ProcessingStatus NVARCHAR(20) NULL,
-        AttemptCount INT NULL,
-        ProcessingStartedAt DATETIME2 NULL,
-        ProcessingCompletedAt DATETIME2 NULL,
-        LastAttemptAt DATETIME2 NULL,
-        LastFailureReason NVARCHAR(500) NULL,
-        TargetSystemActivationStatus NVARCHAR(20) NULL,
-        MigratedToRdName NVARCHAR(150) NULL,
-        Document_Json NVARCHAR(MAX) NULL
-    );
-END;
-GO
-
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordInstances_Hist_01' AND object_id = OBJECT_ID('dbo.MigrationRecordInstances_Hist'))
-    CREATE NONCLUSTERED INDEX IX_MigrationRecordInstances_Hist_01 ON dbo.MigrationRecordInstances_Hist (Id);
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordInstances_Hist_02' AND object_id = OBJECT_ID('dbo.MigrationRecordInstances_Hist'))
-    CREATE NONCLUSTERED INDEX IX_MigrationRecordInstances_Hist_02 ON dbo.MigrationRecordInstances_Hist (Hist_Date, Hist_UserID);
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_MigrationRecordInstances_Hist_03' AND object_id = OBJECT_ID('dbo.MigrationRecordInstances_Hist'))
-    CREATE NONCLUSTERED INDEX IX_MigrationRecordInstances_Hist_03 ON dbo.MigrationRecordInstances_Hist (Hist_RefNo);
-GO
-
-IF OBJECT_ID('dbo.trg_MigrationRecordInstances_I', 'TR') IS NOT NULL DROP TRIGGER dbo.trg_MigrationRecordInstances_I;
-EXEC('
-CREATE TRIGGER dbo.trg_MigrationRecordInstances_I ON dbo.MigrationRecordInstances AFTER INSERT AS
-BEGIN
-    SET NOCOUNT ON;
-    DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
-    DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
-
-    INSERT INTO dbo.MigrationRecordInstances_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
-    SELECT @UserId, @IPAddr, ''I'', i.Id, i.MigrationRecordId, i.EntryNumbersCsv, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.TargetSystemActivationStatus, i.MigratedToRdName, i.Document_Json FROM inserted i;
-END
-');
-GO
-
-IF OBJECT_ID('dbo.trg_MigrationRecordInstances_U', 'TR') IS NOT NULL DROP TRIGGER dbo.trg_MigrationRecordInstances_U;
-EXEC('
-CREATE TRIGGER dbo.trg_MigrationRecordInstances_U ON dbo.MigrationRecordInstances AFTER UPDATE AS
-BEGIN
-    SET NOCOUNT ON;
-    DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
-    DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
-
-    INSERT INTO dbo.MigrationRecordInstances_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
-    SELECT @UserId, @IPAddr, ''U'', i.Id, i.MigrationRecordId, i.EntryNumbersCsv, i.ProcessingStatus, i.AttemptCount, i.ProcessingStartedAt, i.ProcessingCompletedAt, i.LastAttemptAt, i.LastFailureReason, i.TargetSystemActivationStatus, i.MigratedToRdName, i.Document_Json FROM inserted i;
-
-    INSERT INTO dbo.MigrationRecordInstances_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordId, EntryNumbersCsv, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
-    SELECT @UserId, @IPAddr, LEFT(ISNULL(i.EntryNumbersCsv, CAST(i.MigrationRecordId AS NVARCHAR(50))), 50),
-           (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
-           (SELECT i2.* FROM inserted i2 WHERE i2.Id = i.Id FOR JSON AUTO),
-           d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.TargetSystemActivationStatus, d.MigratedToRdName, d.Document_Json
-    FROM inserted i JOIN deleted d ON i.Id = d.Id;
-END
-');
-GO
-
-IF OBJECT_ID('dbo.trg_MigrationRecordInstances_D', 'TR') IS NOT NULL DROP TRIGGER dbo.trg_MigrationRecordInstances_D;
-EXEC('
-CREATE TRIGGER dbo.trg_MigrationRecordInstances_D ON dbo.MigrationRecordInstances AFTER DELETE AS
-BEGIN
-    SET NOCOUNT ON;
-    DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
-    DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
-
-    INSERT INTO dbo.MigrationRecordInstances_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
-    SELECT @UserId, @IPAddr, ''D'', d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.TargetSystemActivationStatus, d.MigratedToRdName, d.Document_Json FROM deleted d;
-
-    INSERT INTO dbo.MigrationRecordInstances_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordId, EntryNumbersCsv, ProcessingStatus, AttemptCount, ProcessingStartedAt, ProcessingCompletedAt, LastAttemptAt, LastFailureReason, TargetSystemActivationStatus, MigratedToRdName, Document_Json)
-    SELECT @UserId, @IPAddr, LEFT(ISNULL(d.EntryNumbersCsv, CAST(d.MigrationRecordId AS NVARCHAR(50))), 50),
-           (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
-           NULL,
-           d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.ProcessingStatus, d.AttemptCount, d.ProcessingStartedAt, d.ProcessingCompletedAt, d.LastAttemptAt, d.LastFailureReason, d.TargetSystemActivationStatus, d.MigratedToRdName, d.Document_Json
+           d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.CodeLookupId, d.DocumentName, d.FileName, d.Status, d.ExistingFileName, d.PerformedByUserId, d.PerformedByUsername, d.ActionDate, d.DestinationPath, d.SizeBytes, d.Sequence, d.SourceImagePath, d.ReasonForFailing, d.TargetSystemValidation, d.WasOriginallyOthers, d.StagedImagePath
     FROM deleted d;
 END
 ');
@@ -2561,6 +2422,8 @@ BEGIN
         Log_Activity  NVARCHAR(1)   NOT NULL,
         Id            INT           NULL,
         MigrationRecordInstanceId INT NULL,
+        MigrationRecordId INT NULL,
+        EntryNumbersCsv NVARCHAR(200) NULL,
         RequestNumber NVARCHAR(30) NULL,
         RangeEntryNumber NVARCHAR(200) NULL,
         OcrExtractionRecordId INT NULL,
@@ -2597,6 +2460,8 @@ BEGIN
         NewValuesJson  NVARCHAR(MAX) NULL CONSTRAINT CK_MigrationRecordTitles_Hist_New CHECK (NewValuesJson IS NULL OR ISJSON(NewValuesJson) = 1),
         Id             INT           NULL,
         MigrationRecordInstanceId INT NULL,
+        MigrationRecordId INT NULL,
+        EntryNumbersCsv NVARCHAR(200) NULL,
         RequestNumber NVARCHAR(30) NULL,
         RangeEntryNumber NVARCHAR(200) NULL,
         OcrExtractionRecordId INT NULL,
@@ -2628,8 +2493,8 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecordTitles_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordInstanceId, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
-    SELECT @UserId, @IPAddr, ''I'', i.Id, i.MigrationRecordInstanceId, i.RequestNumber, i.RangeEntryNumber, i.OcrExtractionRecordId, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.TitleTargetSystemValidation, i.MigrationStatus FROM inserted i;
+    INSERT INTO dbo.MigrationRecordTitles_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
+    SELECT @UserId, @IPAddr, ''I'', i.Id, i.MigrationRecordId, i.EntryNumbersCsv, i.RequestNumber, i.RangeEntryNumber, i.OcrExtractionRecordId, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.TitleTargetSystemValidation, i.MigrationStatus FROM inserted i;
 END
 ');
 GO
@@ -2642,14 +2507,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecordTitles_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordInstanceId, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
-    SELECT @UserId, @IPAddr, ''U'', i.Id, i.MigrationRecordInstanceId, i.RequestNumber, i.RangeEntryNumber, i.OcrExtractionRecordId, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.TitleTargetSystemValidation, i.MigrationStatus FROM inserted i;
+    INSERT INTO dbo.MigrationRecordTitles_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
+    SELECT @UserId, @IPAddr, ''U'', i.Id, i.MigrationRecordId, i.EntryNumbersCsv, i.RequestNumber, i.RangeEntryNumber, i.OcrExtractionRecordId, i.Title, i.TitleType, i.[Plan], i.Block, i.Lot, i.TitleSequence, i.TitleTargetSystemValidation, i.MigrationStatus FROM inserted i;
 
-    INSERT INTO dbo.MigrationRecordTitles_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordInstanceId, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
+    INSERT INTO dbo.MigrationRecordTitles_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordId, EntryNumbersCsv, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
     SELECT @UserId, @IPAddr, LEFT(i.RequestNumber, 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            (SELECT i2.* FROM inserted i2 WHERE i2.Id = i.Id FOR JSON AUTO),
-           d.Id, d.MigrationRecordInstanceId, d.RequestNumber, d.RangeEntryNumber, d.OcrExtractionRecordId, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.TitleTargetSystemValidation, d.MigrationStatus
+           d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.RequestNumber, d.RangeEntryNumber, d.OcrExtractionRecordId, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.TitleTargetSystemValidation, d.MigrationStatus
     FROM inserted i JOIN deleted d ON i.Id = d.Id;
 END
 ');
@@ -2663,14 +2528,14 @@ BEGIN
     DECLARE @UserId NVARCHAR(50) = ISNULL(CAST(SESSION_CONTEXT(N''AppUserId'') AS NVARCHAR(50)), N''0'');
     DECLARE @IPAddr NVARCHAR(64) = CAST(SESSION_CONTEXT(N''AppClientIp'') AS NVARCHAR(64));
 
-    INSERT INTO dbo.MigrationRecordTitles_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordInstanceId, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
-    SELECT @UserId, @IPAddr, ''D'', d.Id, d.MigrationRecordInstanceId, d.RequestNumber, d.RangeEntryNumber, d.OcrExtractionRecordId, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.TitleTargetSystemValidation, d.MigrationStatus FROM deleted d;
+    INSERT INTO dbo.MigrationRecordTitles_Log (Log_UserID, Log_IPAddr, Log_Activity, Id, MigrationRecordId, EntryNumbersCsv, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
+    SELECT @UserId, @IPAddr, ''D'', d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.RequestNumber, d.RangeEntryNumber, d.OcrExtractionRecordId, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.TitleTargetSystemValidation, d.MigrationStatus FROM deleted d;
 
-    INSERT INTO dbo.MigrationRecordTitles_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordInstanceId, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
+    INSERT INTO dbo.MigrationRecordTitles_Hist (Hist_UserID, Hist_IPAddr, Hist_RefNo, OldValuesJson, NewValuesJson, Id, MigrationRecordId, EntryNumbersCsv, RequestNumber, RangeEntryNumber, OcrExtractionRecordId, Title, TitleType, [Plan], Block, Lot, TitleSequence, TitleTargetSystemValidation, MigrationStatus)
     SELECT @UserId, @IPAddr, LEFT(d.RequestNumber, 50),
            (SELECT d2.* FROM deleted d2 WHERE d2.Id = d.Id FOR JSON AUTO),
            NULL,
-           d.Id, d.MigrationRecordInstanceId, d.RequestNumber, d.RangeEntryNumber, d.OcrExtractionRecordId, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.TitleTargetSystemValidation, d.MigrationStatus
+           d.Id, d.MigrationRecordId, d.EntryNumbersCsv, d.RequestNumber, d.RangeEntryNumber, d.OcrExtractionRecordId, d.Title, d.TitleType, d.[Plan], d.Block, d.Lot, d.TitleSequence, d.TitleTargetSystemValidation, d.MigrationStatus
     FROM deleted d;
 END
 ');
@@ -3529,7 +3394,6 @@ GRANT SELECT ON dbo.FetchRuns_Log TO [DCTSDUser];
 GRANT SELECT ON dbo.OcrExtractionRecords_Log TO [DCTSDUser];
 GRANT SELECT ON dbo.ManualValidationRequests_Log TO [DCTSDUser];
 GRANT SELECT ON dbo.MigrationRecords_Log TO [DCTSDUser];
-GRANT SELECT ON dbo.MigrationRecordInstances_Log TO [DCTSDUser];
 GRANT SELECT ON dbo.MigrationRecordTitles_Log TO [DCTSDUser];
 GRANT SELECT ON dbo.MigrationDocuments_Log TO [DCTSDUser];
 GRANT SELECT ON dbo.EmptyFolderRecords_Log TO [DCTSDUser];
@@ -3547,7 +3411,6 @@ GRANT SELECT, INSERT ON dbo.FetchRuns_Hist TO [DCTSDUser];
 GRANT SELECT, INSERT ON dbo.OcrExtractionRecords_Hist TO [DCTSDUser];
 GRANT SELECT, INSERT ON dbo.ManualValidationRequests_Hist TO [DCTSDUser];
 GRANT SELECT, INSERT ON dbo.MigrationRecords_Hist TO [DCTSDUser];
-GRANT SELECT, INSERT ON dbo.MigrationRecordInstances_Hist TO [DCTSDUser];
 GRANT SELECT, INSERT ON dbo.MigrationRecordTitles_Hist TO [DCTSDUser];
 GRANT SELECT, INSERT ON dbo.MigrationDocuments_Hist TO [DCTSDUser];
 GRANT SELECT, INSERT ON dbo.EmptyFolderRecords_Hist TO [DCTSDUser];

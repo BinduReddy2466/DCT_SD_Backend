@@ -32,15 +32,33 @@ public class MigrationRecordConfiguration : IEntityTypeConfiguration<MigrationRe
         builder.Property(r => r.RangeEntryNumber).HasMaxLength(200);
         builder.Property(r => r.EntryNumberRangeCsv).HasMaxLength(200);
 
+        // Moved 2026-12-06 from MigrationRecordInstanceConfiguration (MigrationRecordInstances
+        // removal - see MigrationRecord.cs's own comment for why these live here now).
+        builder.Property(r => r.ProcessingStatus)
+            .HasConversion(
+                v => v == null ? null : StatusDisplay.MigrationProcessingStatusToDisplay(v.Value.ToString()),
+                v => v == null ? null : Enum.Parse<MigrationProcessingStatus>(StatusDisplay.MigrationProcessingStatusToApi(v) ?? v))
+            .HasMaxLength(20);
+        builder.Property(r => r.LastFailureReason).HasMaxLength(500);
+        builder.Property(r => r.TargetSystemActivationStatus).HasMaxLength(20);
+        builder.Property(r => r.MigratedToRdName).HasMaxLength(150);
+        builder.Property(r => r.DocumentJson).HasColumnName("Document_Json");
+
         // Redesigned 2026-12-05: UK_MigrationRecords_01 (RequestNumber, RangeEntryNumber,
         // TitleSequence) moved to MigrationRecordTitleConfiguration (those columns no longer live
         // here). Supports SearchAsync's own query - now a direct, un-grouped read of this table.
         builder.HasIndex(r => r.MigrationDate);
         builder.HasIndex(r => new { r.RdCode, r.RangeEntryNumber, r.MigrationBatchId });
+        builder.HasIndex(r => r.ProcessingStatus);
 
-        builder.HasMany(r => r.Instances)
-            .WithOne(i => i.MigrationRecord)
-            .HasForeignKey(i => i.MigrationRecordId)
+        builder.HasMany(r => r.Titles)
+            .WithOne(t => t.MigrationRecord)
+            .HasForeignKey(t => t.MigrationRecordId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        builder.HasMany(r => r.Documents)
+            .WithOne(d => d.MigrationRecord)
+            .HasForeignKey(d => d.MigrationRecordId)
             .OnDelete(DeleteBehavior.Restrict);
     }
 }

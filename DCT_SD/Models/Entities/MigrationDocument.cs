@@ -6,11 +6,16 @@ public class MigrationDocument
 {
     public int Id { get; set; }
 
-    // Redesigned 2026-12-05: points at the MigrationRecordInstance (one per distinct
-    // EntryNumbersCsv "processing instance") that owns this document, not directly at
-    // MigrationRecords - every Title Sequence sharing that same instance shares these SAME
-    // document rows (no more one duplicated copy per Title).
-    public int MigrationRecordInstanceId { get; set; }
+    public int MigrationRecordId { get; set; }
+
+    // Attribution only, added 2026-12-06 (MigrationRecordInstances removal): which distinct
+    // EntryNumbersCsv subgroup within the parent submission this document belongs to. Every Title
+    // sharing the same (MigrationRecordId, EntryNumbersCsv) pair shares these SAME document rows
+    // (no more one duplicated copy per Title) - scopes the creation-time dedup check and the
+    // unique index (MigrationRecordId, EntryNumbersCsv, FileNameHash) that used to be scoped by the
+    // MigrationRecordInstanceId FK alone.
+    public string? EntryNumbersCsv { get; set; }
+
     public int? CodeLookupId { get; set; }
     public string DocumentName { get; set; } = string.Empty;
     public string FileName { get; set; } = string.Empty;
@@ -62,6 +67,6 @@ public class MigrationDocument
     // is set (see MapToDetail's own CanChangeDocumentType comment for the exact rule).
     public bool WasOriginallyOthers { get; set; }
 
-    public MigrationRecordInstance MigrationRecordInstance { get; set; } = null!;
+    public MigrationRecord MigrationRecord { get; set; } = null!;
     public CodeLookup? CodeLookup { get; set; }
 }

@@ -3,7 +3,7 @@ using DCT_SD.Models.Enums;
 namespace DCT_SD.Models.Entities;
 
 // Added 2026-12-05 (Entry-Number-level MigrationRecords redesign): one row per Title Sequence
-// under one MigrationRecordInstance - everything that genuinely varies per Title (confirmed via
+// under one MigrationRecord - everything that genuinely varies per Title (confirmed via
 // exhaustive grep: RequestNumber, OcrExtractionRecordId, Title/TitleType/Plan/Block/Lot,
 // TitleSequence, TitleTargetSystemValidation, and MigrationStatus, which is never written again
 // after creation) now lives here instead of being duplicated across N separate MigrationRecords
@@ -11,7 +11,13 @@ namespace DCT_SD.Models.Entities;
 public class MigrationRecordTitle
 {
     public int Id { get; set; }
-    public int MigrationRecordInstanceId { get; set; }
+    public int MigrationRecordId { get; set; }
+
+    // Attribution only, added 2026-12-06 (MigrationRecordInstances removal): which distinct
+    // EntryNumbersCsv subgroup within the parent submission this Title belongs to. Titles sharing
+    // the same (MigrationRecordId, EntryNumbersCsv) pair share the SAME MigrationDocuments rows
+    // (matched the same way, via this column plus MigrationDocument's own EntryNumbersCsv).
+    public string? EntryNumbersCsv { get; set; }
 
     public string RequestNumber { get; set; } = string.Empty;
 
@@ -40,6 +46,6 @@ public class MigrationRecordTitle
     // purposes, same role this column already played before this redesign.
     public MigrationStatus? MigrationStatus { get; set; }
 
-    public MigrationRecordInstance MigrationRecordInstance { get; set; } = null!;
+    public MigrationRecord MigrationRecord { get; set; } = null!;
     public OcrExtractionRecord? OcrExtractionRecord { get; set; }
 }

@@ -61,8 +61,6 @@ IF OBJECT_ID('dbo.ManualValidationRequests_Log', 'U') IS NOT NULL DROP TABLE dbo
 IF OBJECT_ID('dbo.ManualValidationRequests_Hist', 'U') IS NOT NULL DROP TABLE dbo.ManualValidationRequests_Hist;
 IF OBJECT_ID('dbo.MigrationRecords_Log', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecords_Log;
 IF OBJECT_ID('dbo.MigrationRecords_Hist', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecords_Hist;
-IF OBJECT_ID('dbo.MigrationRecordInstances_Log', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecordInstances_Log;
-IF OBJECT_ID('dbo.MigrationRecordInstances_Hist', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecordInstances_Hist;
 IF OBJECT_ID('dbo.MigrationRecordTitles_Log', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecordTitles_Log;
 IF OBJECT_ID('dbo.MigrationRecordTitles_Hist', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecordTitles_Hist;
 IF OBJECT_ID('dbo.MigrationDocuments_Log', 'U') IS NOT NULL DROP TABLE dbo.MigrationDocuments_Log;
@@ -85,13 +83,11 @@ GO
    STEP 2 - Base tables with foreign keys, dropped before the tables their
    foreign keys point to (reverse of dct_sd_fresh_install.sql's CREATE order)
    ============================================================================= */
--- MigrationDocuments -> MigrationRecordInstances, CodeLookups
+-- MigrationDocuments -> MigrationRecords, CodeLookups
 IF OBJECT_ID('dbo.MigrationDocuments', 'U') IS NOT NULL DROP TABLE dbo.MigrationDocuments;
--- MigrationRecordTitles -> MigrationRecordInstances, OcrExtractionRecords
+-- MigrationRecordTitles -> MigrationRecords, OcrExtractionRecords
 IF OBJECT_ID('dbo.MigrationRecordTitles', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecordTitles;
--- MigrationRecordInstances -> MigrationRecords
-IF OBJECT_ID('dbo.MigrationRecordInstances', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecordInstances;
--- MigrationRecords (no outgoing FK; safe to drop once MigrationRecordInstances is gone)
+-- MigrationRecords (no outgoing FK; safe to drop once MigrationDocuments/MigrationRecordTitles are gone)
 IF OBJECT_ID('dbo.MigrationRecords', 'U') IS NOT NULL DROP TABLE dbo.MigrationRecords;
 -- ManualValidationRequests -> OcrExtractionRecords
 IF OBJECT_ID('dbo.ManualValidationRequests', 'U') IS NOT NULL DROP TABLE dbo.ManualValidationRequests;

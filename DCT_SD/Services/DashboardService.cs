@@ -113,19 +113,18 @@ public class DashboardService : IDashboardService
         // read rather than pulling full MigrationRecord entities, then buckets in memory.
         // Redesigned 2026-12-05 (MigrationRecords now holds one row per Entry Number submission,
         // not per Title Sequence): projected from MigrationRecordTitles instead - OcrExtractionRecordId
-        // and MigrationStatus live there now, while ProcessingStatus/TargetSystemActivationStatus come
-        // from the owning MigrationRecordInstance and SdStatus/TargetSystemValidation from the owning
-        // (shared) MigrationRecord - same bucketing granularity as before (one row per Title), just
-        // sourced across the 3 new tables instead of one.
+        // and MigrationStatus live there now, while ProcessingStatus/TargetSystemActivationStatus/
+        // SdStatus/TargetSystemValidation all come from the owning MigrationRecord directly - same
+        // bucketing granularity as before (one row per Title), just sourced across 2 tables instead of 3.
         var rawMigrationRows = await _context.MigrationRecordTitles.AsNoTracking()
             .Select(t => new
             {
-                RdCode = t.MigrationRecordInstance.MigrationRecord.RdCode,
-                ProcessingStatus = t.MigrationRecordInstance.ProcessingStatus,
-                SdStatus = t.MigrationRecordInstance.MigrationRecord.SdStatus,
-                TargetSystemValidation = t.MigrationRecordInstance.MigrationRecord.TargetSystemValidation,
+                RdCode = t.MigrationRecord.RdCode,
+                ProcessingStatus = t.MigrationRecord.ProcessingStatus,
+                SdStatus = t.MigrationRecord.SdStatus,
+                TargetSystemValidation = t.MigrationRecord.TargetSystemValidation,
                 MigrationStatus = t.MigrationStatus,
-                TargetSystemActivationStatus = t.MigrationRecordInstance.TargetSystemActivationStatus,
+                TargetSystemActivationStatus = t.MigrationRecord.TargetSystemActivationStatus,
                 t.OcrExtractionRecordId,
                 t.Id,
             })
@@ -164,7 +163,7 @@ public class DashboardService : IDashboardService
         // every document into memory. Also the source for Images "N/A" below (Status ==
         // NotApplicable) - see that field's own comment.
         var docStatusCounts = await _context.MigrationDocuments.AsNoTracking()
-            .GroupBy(d => new { d.MigrationRecordInstance.MigrationRecord.RdCode, d.Status })
+            .GroupBy(d => new { d.MigrationRecord.RdCode, d.Status })
             .Select(g => new { g.Key.RdCode, g.Key.Status, Count = g.Count() })
             .ToListAsync(cancellationToken);
 

@@ -17,6 +17,6 @@ public class MigrationRecordTitleLogEntryConfiguration : IEntityTypeConfiguratio
         builder.Property(e => e.Log_Activity).HasMaxLength(1);
         builder.Property(e => e.MigrationStatus).HasMaxLength(50);
 
-        builder.HasIndex(e => e.MigrationRecordInstanceId);
+        builder.HasIndex(e => e.MigrationRecordId);
     }
 }

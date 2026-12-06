@@ -14,6 +14,21 @@ public interface IMigrationService
     // from a background work item right after Manual Validation's "Ready for Migration" confirm
     // creates these rows - see MigrationService's own XML comment for the full rationale.
     Task ProcessEntryNumbersSequentiallyAsync(IReadOnlyList<int> migrationRecordIds, CancellationToken cancellationToken = default);
+
+    // Per-split-Entry-Number-value preparation (added 2026-12-06, finalized requirements:
+    // "Independent and Sequential Processing"/"Preparation Failure Handling"). `builtRecord` is a
+    // fully-populated but NOT YET persisted MigrationRecord graph (Titles/Documents navigation
+    // collections already set, DocumentJson already seeded verbatim) for exactly one split Entry
+    // Number Range value - built by ManualValidationService.BuildMigrationRecordForRangeValue,
+    // shared by both the Manual Validation and Auto Migration origins. Validates every document's
+    // SourceImagePath, stages (copies) each into the PHILARIS-RD RdCode/RangeValue folder, and
+    // syncs the staged DocumentJson - only once ALL of that succeeds does this add `builtRecord` to
+    // the DbContext, save it (making it visible on Migration Monitoring), and immediately call
+    // InitiateMigrationAsync to continue into the existing API-call flow. On any preparation
+    // failure, nothing is added to the database, every file this call itself copied is deleted, and
+    // the destination directory is removed only if this call created it and it's now empty - the
+    // caller is expected to continue with the next split value regardless of the outcome here.
+    Task<SplitValuePreparationResult> PrepareAndSubmitSplitValueAsync(Models.Entities.MigrationRecord builtRecord, CancellationToken cancellationToken = default);
     Task<string?> GetDocumentImagePathAsync(int migrationId, int documentId, CancellationToken cancellationToken = default);
 
     // The PHILARIS-RD comparison image for a Duplicate SD document - EncryptedBase64 is the raw
@@ -31,3 +46,7 @@ public interface IMigrationService
     Task TriggerReadyForMigrationAsync(int id, CancellationToken cancellationToken = default);
     Task<MigrationDetailDto> ReprocessAsync(int id, string remarks, CancellationToken cancellationToken = default);
 }
+
+// Outcome of one split Entry Number Range value's preparation attempt - see
+// PrepareAndSubmitSplitValueAsync above. MigrationRecordId is set only when Success is true.
+public sealed record SplitValuePreparationResult(bool Success, int? MigrationRecordId, string? FailureReason);

@@ -12,6 +12,7 @@ public class MigrationRecordTitleConfiguration : IEntityTypeConfiguration<Migrat
 
         builder.HasKey(t => t.Id);
 
+        builder.Property(t => t.EntryNumbersCsv).HasMaxLength(200);
         builder.Property(t => t.RequestNumber).HasMaxLength(30).IsRequired();
         builder.Property(t => t.RangeEntryNumber).HasMaxLength(200).IsRequired();
         builder.Property(t => t.Title).HasMaxLength(50);
@@ -36,6 +37,7 @@ public class MigrationRecordTitleConfiguration : IEntityTypeConfiguration<Migrat
             .HasDatabaseName("UK_MigrationRecordTitles_01");
         builder.HasIndex(t => t.MigrationStatus);
         builder.HasIndex(t => t.OcrExtractionRecordId);
+        builder.HasIndex(t => t.MigrationRecordId);
 
         builder.HasOne(t => t.OcrExtractionRecord)
             .WithMany(o => o.MigrationRecordTitles)

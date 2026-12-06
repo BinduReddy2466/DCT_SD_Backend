@@ -25,18 +25,29 @@ public interface IManualValidationService
     Task CloseAsync(int id, string remarks, CancellationToken cancellationToken = default);
     Task ReleaseLocksForUserAsync(int userId, CancellationToken cancellationToken = default);
 
-    // Replaces the old "Migrate" action: marks every sibling in the Entry Number group Status as
-    // ReadyForMigration, records it in Action History, and ensures one MigrationRecords row exists
-    // per (sibling x split Entry Number Range value) combination (MigrationType=ManualValidation)
-    // so each becomes visible on Migration Monitoring. Idempotent - safe to call again, only the
-    // combinations that don't exist yet are created. Never sets MigratedAt itself here - that's
-    // stamped later, per sibling, by MigrationService once every one of that sibling's combinations
-    // has genuinely finished migrating (see MarkManualValidationRequestMigratedIfCompleteAsync).
-    // Returns every not-yet-attempted combination id across the whole group (empty if every
-    // combination already exists and has been attempted) - changed 2026-12-01 from "the single next
-    // one" so one click can queue every remaining combination in the group at once instead of
-    // requiring one click per combination.
-    Task<IReadOnlyList<int>> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default);
+    // Replaces the old "Migrate" action. Redesigned 2026-12-06 (finalized requirements: "Independent
+    // and Sequential Processing" / "Mandatory Distinction"): runs ONLY the synchronous validation
+    // gates (mandatory fields, no unresolved "Others" documents, not already auto-migrating) and
+    // computes which (RequestNumber, split Entry Number Range value) combinations are still missing
+    // across the whole Entry Number group - it no longer creates any MigrationRecords/Titles/
+    // Documents rows or flips any sibling's Status itself. Returns null if nothing is missing at
+    // all (every combination already exists). Otherwise returns a snapshot the caller hands, as-is,
+    // to ProcessReadyForMigrationBatchAsync below - deferred to a background work item so the HTTP
+    // response still returns immediately, exactly as before.
+    Task<ReadyForMigrationBatch?> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default);
+
+    // New 2026-12-06 - the background orchestrator for the batch MarkReadyForMigrationAsync above
+    // just computed. Processes each still-outstanding split Entry Number Range value in `batch`
+    // SEQUENTIALLY (never in parallel) via IMigrationService.PrepareAndSubmitSplitValueAsync - a
+    // value only becomes visible on Migration Monitoring (and only then proceeds into the existing
+    // Migration API flow) once its own preparation has fully succeeded; a failure is captured as a
+    // RecordHistory entry against every affected sibling and processing continues with the next
+    // value, never rolling back a sibling value. Only once every (RequestNumber, RangeValue)
+    // combination for a given sibling exists does that sibling's Status flip to ReadyForMigration
+    // (logged exactly like the old synchronous flip did) - a sibling with a still-outstanding value
+    // keeps its current Status and stays on the Manual Validation list; a later "Mark Ready for
+    // Migration" click naturally reprocesses only what's still missing.
+    Task ProcessReadyForMigrationBatchAsync(ReadyForMigrationBatch batch, CancellationToken cancellationToken = default);
     Task<TitleSequenceDto> RetrieveTitleSequenceAsync(RetrieveTitleSequenceRequestDto request, CancellationToken cancellationToken = default);
 
     // Persists a Title Sequence value the user picked from the "Repeating Title Number" modal
@@ -63,9 +74,43 @@ public interface IManualValidationService
     // takes a GROUP of already-individually-validated OcrExtractionRecords sharing one (RdCode,
     // EntryNumberRange), batched together by the hosted service within one poll tick - every
     // Title landing on the same Entry Number in that tick collapses into one shared MigrationRecord
-    // parent + MigrationRecordInstance(s), same as Manual Validation's own sibling-group pattern.
+    // parent, same as Manual Validation's own sibling-group pattern.
     // Reuses the exact same document-parsing/combination-math helpers as that path.
     // ConflictException on a genuine duplicate-creation race. Returns the touched/created
     // MigrationRecord parent ids (empty if every combination already existed).
     Task<IReadOnlyList<int>> CreateMigrationRecordsForOcrExtractionGroupAsync(IReadOnlyList<OcrExtractionRecord> group, CancellationToken cancellationToken = default);
 }
+
+// Everything needed to describe one Title Sequence's own contribution to a migration submission,
+// independent of whether it came from a ManualValidationRequest sibling or an OcrExtractionRecord -
+// shared by MarkReadyForMigrationAsync and CreateMigrationRecordsForOcrExtractionGroupAsync.
+public sealed record TitleSubmission(
+    string RequestNumber,
+    int? OcrExtractionRecordId,
+    string RdCode,
+    string RdName,
+    string? EntryNumberRangeCsv,
+    string? EntryNumbersCsv,
+    string? Title,
+    Models.Enums.TitleType? TitleType,
+    string? Plan,
+    string? Block,
+    string? Lot,
+    string? TitleSequence,
+    string? DocumentsJson);
+
+// One still-outstanding split Entry Number Range value and every Title Submission landing on it
+// within one "Ready for Migration" click.
+public sealed record ReadyForMigrationRangeValueBatch(string RangeValue, IReadOnlyList<TitleSubmission> Titles);
+
+// Snapshot MarkReadyForMigrationAsync returns once its synchronous validation gates pass - carries
+// everything ProcessReadyForMigrationBatchAsync needs to run entirely in the background. SiblingIds
+// is every sibling in the clicked record's own Entry Number group (not just ones with something
+// outstanding), since the orchestrator re-evaluates each one's own remaining combinations once
+// every batch has been attempted - one click's own batches can satisfy more than one sibling.
+public sealed record ReadyForMigrationBatch(
+    Guid MigrationBatchId,
+    int? ProcessedByUserId,
+    string? ProcessedByUsername,
+    IReadOnlyList<ReadyForMigrationRangeValueBatch> Batches,
+    IReadOnlyList<int> SiblingIds);

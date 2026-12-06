@@ -12,6 +12,7 @@ public class MigrationDocumentConfiguration : IEntityTypeConfiguration<Migration
 
         builder.HasKey(d => d.Id);
 
+        builder.Property(d => d.EntryNumbersCsv).HasMaxLength(200);
         builder.Property(d => d.DocumentName).HasMaxLength(200).IsRequired();
         builder.Property(d => d.FileName).HasMaxLength(260).IsRequired();
         builder.Property(d => d.Status).HasConversion<int>().IsRequired();
@@ -29,13 +30,13 @@ public class MigrationDocumentConfiguration : IEntityTypeConfiguration<Migration
         builder.Property(d => d.ReasonForFailing).HasMaxLength(500);
         builder.Property(d => d.TargetSystemValidation).HasMaxLength(100);
 
-        builder.HasIndex(d => d.MigrationRecordInstanceId);
-        // Redesigned 2026-12-05: scoped per MigrationRecordInstance (one per distinct
-        // EntryNumbersCsv processing instance), not per MigrationRecord - still allows the same
-        // filename to legitimately recur across two different instances under one Entry Number
+        builder.HasIndex(d => d.MigrationRecordId);
+        // Redesigned 2026-12-06 (MigrationRecordInstances removal): scoped per
+        // (MigrationRecordId, EntryNumbersCsv) - still allows the same filename to legitimately
+        // recur across two different EntryNumbersCsv subgroups under one Entry Number
         // (StageSupportingDocumentImages' own collision-disambiguation only needs to avoid a
-        // collision WITHIN one instance's own folder).
-        builder.HasIndex(d => new { d.MigrationRecordInstanceId, d.FileName }).IsUnique();
+        // collision WITHIN one subgroup's own folder).
+        builder.HasIndex(d => new { d.MigrationRecordId, d.EntryNumbersCsv, d.FileName }).IsUnique();
         builder.HasIndex(d => d.CodeLookupId);
 
         builder.HasOne(d => d.CodeLookup)

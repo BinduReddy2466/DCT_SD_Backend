@@ -26,14 +26,16 @@ public class ManualValidationService : IManualValidationService
     private readonly ICurrentUserService _currentUserService;
     private readonly IRdFetchApiClient _rdFetchApiClient;
     private readonly ISdAutoConversionClient _sdAutoConversionClient;
+    private readonly IMigrationService _migrationService;
     private readonly ILogger<ManualValidationService> _logger;
 
-    public ManualValidationService(ApplicationDbContext context, ICurrentUserService currentUserService, IRdFetchApiClient rdFetchApiClient, ISdAutoConversionClient sdAutoConversionClient, ILogger<ManualValidationService> logger)
+    public ManualValidationService(ApplicationDbContext context, ICurrentUserService currentUserService, IRdFetchApiClient rdFetchApiClient, ISdAutoConversionClient sdAutoConversionClient, IMigrationService migrationService, ILogger<ManualValidationService> logger)
     {
         _context = context;
         _currentUserService = currentUserService;
         _rdFetchApiClient = rdFetchApiClient;
         _sdAutoConversionClient = sdAutoConversionClient;
+        _migrationService = migrationService;
         _logger = logger;
     }
 
@@ -59,7 +61,7 @@ public class ManualValidationService : IManualValidationService
             // combinations and any number of siblings; the record only drops off once every
             // combination across the whole group has at least been claimed/attempted.
             query = query.Where(r => r.Status != ManualValidationStatus.ReadyForMigration
-                || _context.MigrationRecordTitles.Any(t => t.MigrationRecordInstance.ProcessingStatus == null
+                || _context.MigrationRecordTitles.Any(t => t.MigrationRecord.ProcessingStatus == null
                     && (t.RequestNumber == r.RequestNumber
                         || (r.RdCode != null && r.EntryNumberRange != null
                             && _context.ManualValidationRequests.Any(sib =>
@@ -1122,13 +1124,13 @@ public class ManualValidationService : IManualValidationService
     // per combination. Combination creation itself stays idempotent/incremental (safe to call
     // again) so this single method serves both the very first call (nothing exists yet) and every
     // later one (some/all combinations already exist, e.g. a retry after a partial failure).
-    public async Task<IReadOnlyList<int>> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default)
+    public async Task<ReadyForMigrationBatch?> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default)
     {
         var record = await GetActiveRecordAsync(id, cancellationToken);
         EnsureNotLockedByAnotherUser(record);
 
         // Locking stays scoped to `record` alone, same precedent as SaveAsync's own group handling
-        // above - group siblings are written regardless of their own lock state.
+        // above - group siblings are read regardless of their own lock state.
         var group = await GetEntryNumberGroupAsync(record, cancellationToken);
 
         // Same mandatory-fields gate the old Migrate action used, now applied to every member of
@@ -1173,12 +1175,12 @@ public class ManualValidationService : IManualValidationService
         // Per-COMBINATION existing check (RequestNumber + the specific split Range Entry Number
         // value), not per-sibling (client requirement, 2026-11-27 - fixes a pre-existing bug: a
         // sibling can legitimately have SOME of its split Entry Number Range values already
-        // migrated and others still missing; only the missing combinations are created below,
+        // migrated and others still missing; only the missing combinations are prepared below,
         // every click is safe to call again without duplicating what already exists). Redesigned
         // 2026-12-05: RequestNumber/RangeEntryNumber now live on MigrationRecordTitles, not
         // MigrationRecords.
         var requestNumbers = group.Select(g => g.RequestNumber).ToList();
-        var existingCombinations = (await _context.MigrationRecordTitles
+        var existingCombinations = (await _context.MigrationRecordTitles.AsNoTracking()
             .Where(t => requestNumbers.Contains(t.RequestNumber))
             .Select(t => new { t.RequestNumber, t.RangeEntryNumber })
             .ToListAsync(cancellationToken))
@@ -1187,33 +1189,25 @@ public class ManualValidationService : IManualValidationService
 
         var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
 
-        // Pre-resolved once (not per sibling/entry number/document) - used below to populate each
-        // new MigrationDocument's CodeLookupId immediately, same shape as
-        // MigrationService.GetDocumentTypeLookupAsync.
-        var documentTypeLookup = await _context.CodeLookups.AsNoTracking()
-            .Where(c => c.LookupType == CodeLookupTypes.DocumentType)
-            .ToDictionaryAsync(c => c.Code, c => c.Id, cancellationToken);
-
-        // One shared id for every MigrationRecord row this single click creates (2026-12-05,
-        // client-confirmed) - distinguishes this submission from an earlier or later one for the
-        // SAME (RdCode, RangeEntryNumber) combination, so each shows as its own separate record in
-        // Migration Monitoring (see MigrationRecord.MigrationBatchId) instead of being merged
-        // into/hidden behind another submission's row. Generated once here, not per sibling/range
-        // value, so every row created across the whole group below shares it.
+        // One shared id for every MigrationRecord row this single click eventually prepares
+        // (2026-12-05, client-confirmed) - distinguishes this submission from an earlier or later
+        // one for the SAME (RdCode, RangeEntryNumber) combination, so each shows as its own
+        // separate record in Migration Monitoring (see MigrationRecord.MigrationBatchId) instead of
+        // being merged into/hidden behind another submission's row.
         var migrationBatchId = Guid.NewGuid();
 
-        // Redesigned 2026-12-05 (Entry-Number-level MigrationRecords): at most ONE MigrationRecord
-        // parent row per distinct rangeValue, and at most one MigrationRecordInstance per distinct
-        // (rangeValue, EntryNumbersCsv) pair - shared across every sibling below that lands on the
-        // same rangeValue/instance within this one click, via GetOrCreateMigrationRecordInstance.
-        var parentsByRangeValue = new Dictionary<string, MigrationRecord>();
-        var instancesByKey = new Dictionary<(string RangeValue, string EntryNumbersCsv), MigrationRecordInstance>();
+        // Grouped by rangeValue up front (redesigned 2026-12-06, finalized requirements:
+        // "Independent and Sequential Processing") - no DB writes happen here at all; this is a
+        // pure in-memory snapshot of what's still missing, handed to the background orchestrator
+        // (ProcessReadyForMigrationBatchAsync) which prepares and submits each rangeValue on its
+        // own, sequentially, only after which it decides whether to flip each sibling's Status.
+        var byRangeValue = new Dictionary<string, List<TitleSubmission>>();
 
         foreach (var sibling in group)
         {
             // The real operative entry-number axis is EntryNumberRange (client-confirmed,
             // 2026-11-27 - this used to incorrectly split the preserved, display-only
-            // EntryNumbersCsv instead; see MigrationRecordInstance.EntryNumbersCsv's own comment
+            // EntryNumbersCsv instead; see MigrationRecordTitle.EntryNumbersCsv's own comment
             // for why that field must stay unsplit/verbatim).
             var siblingRangeValues = EntryNumberCsvParser.Split(sibling.EntryNumberRange);
             var missingRangeValues = siblingRangeValues
@@ -1222,38 +1216,45 @@ public class ManualValidationService : IManualValidationService
 
             if (missingRangeValues.Count == 0)
             {
-                continue;
-            }
-
-            if (sibling.Status != ManualValidationStatus.ReadyForMigration)
-            {
-                var originalStatus = sibling.Status;
-                sibling.Status = ManualValidationStatus.ReadyForMigration;
-                sibling.UpdatedByUserId = _currentUserService.UserId;
-                sibling.UpdatedByUsername = displayName;
-                sibling.UpdatedAt = DateTime.UtcNow;
-
-                // Action History entry via the existing RecordHistory mechanism - no new
-                // table/column. Action is stored as the literal display string (not an enum
-                // .ToString()) because, unlike Saved/Closed, "Ready for Migration" has spaces that
-                // a plain enum name can't produce; the same string is what <status-badge> renders
-                // for this action.
-                _context.RecordHistory.Add(new RecordHistory
+                // Safety net: every combination for this sibling already exists (e.g. a prior
+                // click's background orchestrator created them all but the process was interrupted
+                // before it reached its own final Status-flip pass) - flip it right here, since
+                // this needs no file I/O/external API call, only a DB check already in hand.
+                // Without this, a sibling could be left permanently stuck pending a background pass
+                // that will never run again (the next click would find nothing missing and return
+                // null before ever reaching ProcessReadyForMigrationBatchAsync's own flip logic).
+                if (sibling.Status != ManualValidationStatus.ReadyForMigration)
                 {
-                    TableName = RecordHistoryTables.ManualValidationRequests,
-                    RecordId = sibling.Id,
-                    RefNo = sibling.RequestNumber,
-                    Action = "Ready for Migration",
-                    Remarks = $"Status: Previous = '{FormatValueForHistory(StatusDisplay.ManualValidationStatusToDisplay(originalStatus.ToString()))}', Current = 'Ready for Migration'",
-                    ByUserId = _currentUserService.UserId,
-                    ByUsername = displayName ?? "system",
-                    CreatedAt = DateTime.UtcNow,
-                });
+                    var originalStatus = sibling.Status;
+                    sibling.Status = ManualValidationStatus.ReadyForMigration;
+                    sibling.UpdatedByUserId = _currentUserService.UserId;
+                    sibling.UpdatedByUsername = displayName;
+                    sibling.UpdatedAt = DateTime.UtcNow;
+
+                    _context.RecordHistory.Add(new RecordHistory
+                    {
+                        TableName = RecordHistoryTables.ManualValidationRequests,
+                        RecordId = sibling.Id,
+                        RefNo = sibling.RequestNumber,
+                        Action = "Ready for Migration",
+                        Remarks = $"Status: Previous = '{FormatValueForHistory(StatusDisplay.ManualValidationStatusToDisplay(originalStatus.ToString()))}', Current = 'Ready for Migration'",
+                        ByUserId = _currentUserService.UserId,
+                        ByUsername = displayName ?? "system",
+                        CreatedAt = DateTime.UtcNow,
+                    });
+
+                    await _context.SaveChangesAsync(cancellationToken);
+                }
+
+                continue;
             }
 
             var titleSubmission = new TitleSubmission(
                 RequestNumber: sibling.RequestNumber,
                 OcrExtractionRecordId: sibling.OcrExtractionRecordId,
+                RdCode: sibling.RdCode!,
+                RdName: sibling.RdName!,
+                EntryNumberRangeCsv: sibling.EntryNumberRange,
                 EntryNumbersCsv: sibling.EntryNumbersCsv,
                 Title: sibling.Title,
                 TitleType: sibling.TitleType,
@@ -1263,87 +1264,231 @@ public class ManualValidationService : IManualValidationService
                 TitleSequence: sibling.TitleSequence,
                 DocumentsJson: sibling.DocumentsJson);
 
-            // One MigrationRecord parent row per distinct rangeValue (client requirement,
-            // 2026-11-12, corrected 2026-11-27 to split the right field; redesigned 2026-12-05 so
-            // every sibling sharing a rangeValue lands on the SAME parent row, matching the one
-            // real CreateSDConversion call that's actually made per Entry Number).
             foreach (var rangeValue in missingRangeValues)
             {
-                GetOrCreateMigrationRecordWithTitle(
-                    parentsByRangeValue,
-                    instancesByKey,
-                    rdCode: sibling.RdCode!,
-                    rdName: sibling.RdName!,
-                    rangeValue: rangeValue!,
-                    entryNumberRangeCsv: sibling.EntryNumberRange,
-                    migrationBatchId: migrationBatchId,
-                    migrationType: Models.Enums.MigrationType.ManualValidation,
-                    processedByUserId: _currentUserService.UserId,
-                    processedByUsername: displayName,
-                    title: titleSubmission,
-                    documentTypeLookup: documentTypeLookup,
-                    excludeOthersFromSubmission: false);
+                var key = rangeValue ?? string.Empty;
+                if (!byRangeValue.TryGetValue(key, out var list))
+                {
+                    list = new List<TitleSubmission>();
+                    byRangeValue[key] = list;
+                }
+
+                list.Add(titleSubmission);
             }
         }
 
-        try
+        if (byRangeValue.Count == 0)
         {
-            await _context.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-            // UK_MigrationRecordTitles_01 (unique RequestNumber + RangeEntryNumber + TitleSequence)
-            // caught a concurrent duplicate submission - the pre-check above already covers the
-            // common case; this is the defense-in-depth backstop for a genuine race between two
-            // near-simultaneous clicks (on the same record, or on two different siblings of the
-            // same group at once).
-            throw new ConflictException("This Entry Record has already been marked Ready for Migration.");
+            return null;
         }
 
-        // Every not-yet-attempted combination across the WHOLE group (pre-existing rows included,
-        // not just ones created just now) - deterministic by (parent) Id, i.e. creation order. The
-        // creation above only ensures every combination exists at all; this is the full set of
-        // PARENT MigrationRecords ids the caller now queues for background processing in one go -
-        // one id can cover multiple Titles/instances, all processed together by
-        // MigrationService.ProcessMigrationGroupAsync.
-        var stillEligibleIds = await _context.MigrationRecordInstances
-            .Where(i => i.ProcessingStatus == null && i.Titles.Any(t => requestNumbers.Contains(t.RequestNumber)))
-            .Select(i => i.MigrationRecordId)
-            .Distinct()
-            .OrderBy(id => id)
-            .ToListAsync(cancellationToken);
+        var batches = byRangeValue.Select(kv => new ReadyForMigrationRangeValueBatch(kv.Key, kv.Value)).ToList();
+        var siblingIds = group.Select(g => g.Id).ToList();
 
-        return stillEligibleIds;
+        return new ReadyForMigrationBatch(migrationBatchId, _currentUserService.UserId, displayName, batches, siblingIds);
     }
 
-    // Shared by MarkReadyForMigrationAsync and CreateMigrationRecordsForOcrExtractionAsync
-    // (2026-12-05 redesign) - everything needed to describe one Title Sequence's own contribution
-    // to a migration submission, independent of whether it came from a ManualValidationRequest
-    // sibling or a single OcrExtractionRecord.
-    private sealed record TitleSubmission(
-        string RequestNumber,
-        int? OcrExtractionRecordId,
-        string? EntryNumbersCsv,
-        string? Title,
-        Models.Enums.TitleType? TitleType,
-        string? Plan,
-        string? Block,
-        string? Lot,
-        string? TitleSequence,
-        string? DocumentsJson);
+    public async Task ProcessReadyForMigrationBatchAsync(ReadyForMigrationBatch batch, CancellationToken cancellationToken = default)
+    {
+        // Pre-resolved once (not per rangeValue/title/document) - used below to populate each new
+        // MigrationDocument's CodeLookupId immediately, same shape as
+        // MigrationService.GetDocumentTypeLookupAsync.
+        var documentTypeLookup = await _context.CodeLookups.AsNoTracking()
+            .Where(c => c.LookupType == CodeLookupTypes.DocumentType)
+            .ToDictionaryAsync(c => c.Code, c => c.Id, cancellationToken);
 
-    // Finds (within this one call's own in-memory dictionaries, scoped to one migrationBatchId) or
-    // creates the one MigrationRecord parent row for `rangeValue`, and within it the one
-    // MigrationRecordInstance for `title`'s own EntryNumbersCsv "processing instance" - then adds
-    // one MigrationRecordTitle for `title` to that instance. A brand-new instance also gets its own
-    // document set created once here (never per Title - every Title sharing this same instance
-    // shares these SAME MigrationDocuments rows, no duplication), seeded with `title.DocumentsJson`
-    // copied VERBATIM (preserves isDuplicate-flagged entries, which never get their own
-    // MigrationDocuments row - see ParseDocumentItems/DocumentJsonItem) so DocumentJson stays a
-    // real source document, never something rebuilt purely from MigrationDocuments rows.
+        foreach (var rangeBatch in batch.Batches)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Re-checked fresh immediately before staging (added 2026-12-06, finalized
+            // requirements verification: "if the user clicks Mark Ready for Migration multiple
+            // times while background preparation is running, ensure concurrent processing cannot
+            // create duplicate records, copy duplicate images or submit duplicate API requests") -
+            // `batch` itself is a snapshot taken when the click happened, which can go stale if
+            // another overlapping click (or this same batch's own earlier range values) already
+            // completed some of these combinations by the time this rangeValue's own turn comes up.
+            // Narrows the window before the unique-constraint/DbUpdateException catch inside
+            // PrepareAndSubmitSplitValueAsync (the actual, final correctness guarantee against a
+            // duplicate row/API submission) - this is a cheap, purely load-shedding skip, not a
+            // substitute for that guarantee.
+            var stillMissingTitles = await FilterStillMissingTitlesAsync(rangeBatch.RangeValue, rangeBatch.Titles, cancellationToken);
+            if (stillMissingTitles.Count == 0)
+            {
+                continue;
+            }
+
+            var builtRecord = BuildMigrationRecordForRangeValue(
+                rangeBatch.RangeValue,
+                stillMissingTitles,
+                batch.MigrationBatchId,
+                Models.Enums.MigrationType.ManualValidation,
+                batch.ProcessedByUserId,
+                batch.ProcessedByUsername,
+                documentTypeLookup,
+                excludeOthersFromSubmission: false);
+
+            var result = await _migrationService.PrepareAndSubmitSplitValueAsync(builtRecord, cancellationToken);
+
+            if (!result.Success)
+            {
+                var affectedRequestNumbers = rangeBatch.Titles.Select(t => t.RequestNumber).Distinct().ToList();
+                _logger.LogWarning(
+                    "ProcessReadyForMigrationBatchAsync: preparation failed for Entry Number '{RangeValue}' (RequestNumbers {RequestNumbers}): {Reason}",
+                    rangeBatch.RangeValue, string.Join(',', affectedRequestNumbers), result.FailureReason);
+
+                var affectedSiblings = await _context.ManualValidationRequests
+                    .Where(v => batch.SiblingIds.Contains(v.Id) && affectedRequestNumbers.Contains(v.RequestNumber))
+                    .ToListAsync(cancellationToken);
+
+                foreach (var sibling in affectedSiblings)
+                {
+                    _context.RecordHistory.Add(new RecordHistory
+                    {
+                        TableName = RecordHistoryTables.ManualValidationRequests,
+                        RecordId = sibling.Id,
+                        RefNo = sibling.RequestNumber,
+                        Action = "Migration Preparation Failed",
+                        Remarks = $"Entry Number '{rangeBatch.RangeValue}': {result.FailureReason}",
+                        ByUserId = batch.ProcessedByUserId,
+                        ByUsername = batch.ProcessedByUsername ?? "system",
+                        CreatedAt = DateTime.UtcNow,
+                    });
+                }
+
+                await _context.SaveChangesAsync(cancellationToken);
+            }
+        }
+
+        // Only once every batch has been attempted: re-check each sibling's own remaining
+        // combinations and flip Status to ReadyForMigration only for one with nothing missing left
+        // - a sibling with a still-outstanding value (this attempt's failure, or a pre-existing one
+        // from an earlier click) keeps its current Status and stays on the Manual Validation list.
+        var siblings = await _context.ManualValidationRequests
+            .Where(v => batch.SiblingIds.Contains(v.Id))
+            .ToListAsync(cancellationToken);
+
+        var requestNumbersInBatch = siblings.Select(s => s.RequestNumber).Distinct().ToList();
+        var stillExistingCombinations = (await _context.MigrationRecordTitles.AsNoTracking()
+            .Where(t => requestNumbersInBatch.Contains(t.RequestNumber))
+            .Select(t => new { t.RequestNumber, t.RangeEntryNumber })
+            .ToListAsync(cancellationToken))
+            .Select(e => (e.RequestNumber, RangeValue: e.RangeEntryNumber ?? string.Empty))
+            .ToHashSet();
+
+        var displayNameForFlip = batch.ProcessedByUsername;
+        foreach (var sibling in siblings)
+        {
+            var stillMissing = EntryNumberCsvParser.Split(sibling.EntryNumberRange)
+                .Any(v => !stillExistingCombinations.Contains((sibling.RequestNumber, v ?? string.Empty)));
+
+            if (stillMissing || sibling.Status == ManualValidationStatus.ReadyForMigration)
+            {
+                continue;
+            }
+
+            var originalStatus = sibling.Status;
+            sibling.Status = ManualValidationStatus.ReadyForMigration;
+            sibling.UpdatedByUserId = batch.ProcessedByUserId;
+            sibling.UpdatedByUsername = displayNameForFlip;
+            sibling.UpdatedAt = DateTime.UtcNow;
+
+            // Action History entry via the existing RecordHistory mechanism - no new table/column.
+            // Action is stored as the literal display string (not an enum .ToString()) because,
+            // unlike Saved/Closed, "Ready for Migration" has spaces that a plain enum name can't
+            // produce; the same string is what <status-badge> renders for this action.
+            _context.RecordHistory.Add(new RecordHistory
+            {
+                TableName = RecordHistoryTables.ManualValidationRequests,
+                RecordId = sibling.Id,
+                RefNo = sibling.RequestNumber,
+                Action = "Ready for Migration",
+                Remarks = $"Status: Previous = '{FormatValueForHistory(StatusDisplay.ManualValidationStatusToDisplay(originalStatus.ToString()))}', Current = 'Ready for Migration'",
+                ByUserId = batch.ProcessedByUserId,
+                ByUsername = displayNameForFlip ?? "system",
+                CreatedAt = DateTime.UtcNow,
+            });
+        }
+
+        await _context.SaveChangesAsync(cancellationToken);
+    }
+
+    // Fresh re-check (added 2026-12-06, concurrency verification pass) - re-queries
+    // MigrationRecordTitles right now for exactly the (RequestNumber, rangeValue) combinations
+    // `titles` represents, returning only the ones that still don't have a row. Used immediately
+    // before staging/building a split value's graph, to skip a title a concurrent, overlapping
+    // attempt already finished since the batch snapshot was taken.
+    private async Task<List<TitleSubmission>> FilterStillMissingTitlesAsync(string rangeValue, IReadOnlyList<TitleSubmission> titles, CancellationToken cancellationToken)
+    {
+        var requestNumbers = titles.Select(t => t.RequestNumber).Distinct().ToList();
+        var existingNow = (await _context.MigrationRecordTitles.AsNoTracking()
+            .Where(t => requestNumbers.Contains(t.RequestNumber) && t.RangeEntryNumber == rangeValue)
+            .Select(t => t.RequestNumber)
+            .ToListAsync(cancellationToken))
+            .ToHashSet();
+
+        return titles.Where(t => !existingNow.Contains(t.RequestNumber)).ToList();
+    }
+
+    // Builds the in-memory MigrationRecord + MigrationRecordTitles + MigrationDocuments graph for
+    // ONE split Entry Number Range value, reusing GetOrCreateMigrationRecordWithTitle's existing
+    // per-title field-mapping logic for every title landing on it - NOT yet added to the DbContext
+    // (deferred until MigrationService.PrepareAndSubmitSplitValueAsync's own staging succeeds).
+    // Shared by both origins: ProcessReadyForMigrationBatchAsync (Manual Validation) and
+    // CreateMigrationRecordsForOcrExtractionGroupAsync (Auto Migration) below.
+    private MigrationRecord BuildMigrationRecordForRangeValue(
+        string rangeValue,
+        IReadOnlyList<TitleSubmission> titles,
+        Guid migrationBatchId,
+        Models.Enums.MigrationType migrationType,
+        int? processedByUserId,
+        string? processedByUsername,
+        Dictionary<string, int> documentTypeLookup,
+        bool excludeOthersFromSubmission)
+    {
+        var parentsByRangeValue = new Dictionary<string, MigrationRecord>();
+        var createdGroups = new HashSet<(string RangeValue, string EntryNumbersCsv)>();
+
+        foreach (var title in titles)
+        {
+            GetOrCreateMigrationRecordWithTitle(
+                parentsByRangeValue,
+                createdGroups,
+                rdCode: title.RdCode,
+                rdName: title.RdName,
+                rangeValue: rangeValue,
+                entryNumberRangeCsv: title.EntryNumberRangeCsv,
+                migrationBatchId: migrationBatchId,
+                migrationType: migrationType,
+                processedByUserId: processedByUserId,
+                processedByUsername: processedByUsername,
+                title: title,
+                documentTypeLookup: documentTypeLookup,
+                excludeOthersFromSubmission: excludeOthersFromSubmission);
+        }
+
+        return parentsByRangeValue[rangeValue];
+    }
+
+    // Finds (within this one call's own in-memory dictionary) or
+    // creates the one MigrationRecord parent row for `rangeValue`, then adds one
+    // MigrationRecordTitle for `title`, tagged with `title`'s own EntryNumbersCsv submission-group
+    // value. A brand-new (rangeValue, EntryNumbersCsv) group also gets its own document set created
+    // once here (never per Title - every Title sharing this same group shares these SAME
+    // MigrationDocuments rows, no duplication), seeded with `title.DocumentsJson` copied VERBATIM
+    // into the parent's own DocumentJson, under this group's own key (preserves isDuplicate-flagged
+    // entries, which never get their own MigrationDocuments row - see ParseDocumentItems/
+    // DocumentJsonItem) so DocumentJson stays a real source document, never something rebuilt
+    // purely from MigrationDocuments rows. Simplified 2026-12-06 (MigrationRecordInstances removal):
+    // `createdGroups` tracks the same dedup key the old instancesByKey dictionary used, now just a
+    // "has this group's documents already been created in this call" guard. Redesigned again
+    // 2026-12-06 (finalized requirements: "Independent and Sequential Processing") - deliberately
+    // does NOT add `parent` to the DbContext itself anymore: the caller (BuildMigrationRecordForRangeValue)
+    // only builds the in-memory graph; MigrationService.PrepareAndSubmitSplitValueAsync adds and
+    // saves it, but only after this split value's own image staging has already succeeded.
     private void GetOrCreateMigrationRecordWithTitle(
         Dictionary<string, MigrationRecord> parentsByRangeValue,
-        Dictionary<(string RangeValue, string EntryNumbersCsv), MigrationRecordInstance> instancesByKey,
+        HashSet<(string RangeValue, string EntryNumbersCsv)> createdGroups,
         string rdCode,
         string rdName,
         string rangeValue,
@@ -1375,24 +1520,19 @@ public class ManualValidationService : IManualValidationService
                 MigrationBatchId = migrationBatchId,
             };
             parentsByRangeValue[rangeValue] = parent;
-            _context.MigrationRecords.Add(parent);
         }
 
-        var instanceKey = (rangeValue, title.EntryNumbersCsv ?? string.Empty);
-        if (!instancesByKey.TryGetValue(instanceKey, out var instance))
+        // Preserved verbatim (never split) - the client's "Original Entry Number CSV" reference
+        // value, never sent to the external API (RangeEntryNumber is, on the parent, above). "" is
+        // the sentinel group key for a null value, matching MigrationService's own convention.
+        var groupKey = title.EntryNumbersCsv ?? string.Empty;
+        var groupIdentity = (rangeValue, groupKey);
+        if (createdGroups.Add(groupIdentity))
         {
-            instance = new MigrationRecordInstance
-            {
-                // Preserved verbatim (never split) - the client's "Original Entry Number CSV"
-                // reference value, never sent to the external API (RangeEntryNumber is, on the
-                // parent, above).
-                EntryNumbersCsv = title.EntryNumbersCsv,
-                // Verbatim copy - preserves the original JSON structure exactly as Manual
-                // Validation/OCR produced it. ProcessingStatus starts null ("not yet initiated").
-                DocumentJson = title.DocumentsJson,
-            };
-            parent.Instances.Add(instance);
-            instancesByKey[instanceKey] = instance;
+            // Verbatim copy, seeded under this group's own key - preserves the original JSON
+            // structure exactly as Manual Validation/OCR produced it. ProcessingStatus starts null
+            // ("not yet initiated") on the parent.
+            parent.DocumentJson = MigrationRecordDocumentJsonHelper.SetGroupDocumentJson(parent.DocumentJson, groupKey, title.DocumentsJson);
 
             // One MigrationDocuments row per supporting document, created immediately - not
             // deferred until the SD Auto Conversion API responds (client requirement, 2026-11-12:
@@ -1416,8 +1556,9 @@ public class ManualValidationService : IManualValidationService
                 // false) instead submits an Others document to the API like any other (changed
                 // 2026-12-01) - this divergence between the two origins is pre-existing, not
                 // introduced by this redesign.
-                instance.Documents.Add(new MigrationDocument
+                parent.Documents.Add(new MigrationDocument
                 {
+                    EntryNumbersCsv = title.EntryNumbersCsv,
                     DocumentName = documentName,
                     FileName = item.RenamedFileName,
                     SourceImagePath = item.ImagePath,
@@ -1429,8 +1570,9 @@ public class ManualValidationService : IManualValidationService
             }
         }
 
-        instance.Titles.Add(new MigrationRecordTitle
+        parent.Titles.Add(new MigrationRecordTitle
         {
+            EntryNumbersCsv = title.EntryNumbersCsv,
             RequestNumber = title.RequestNumber,
             RangeEntryNumber = rangeValue,
             OcrExtractionRecordId = title.OcrExtractionRecordId,
@@ -1456,10 +1598,20 @@ public class ManualValidationService : IManualValidationService
     // every still-eligible record sharing one (RdCode, EntryNumberRange) within one poll tick
     // before calling this, mirroring MarkReadyForMigrationAsync's own sibling-group pattern, so
     // multiple automated Titles landing on the same Entry Number in one tick collapse into one
-    // shared MigrationRecord parent + MigrationRecordInstance(s) too, exactly like the Manual
-    // Validation path. Every member of `group` is assumed already individually validated by the
+    // shared MigrationRecord parent too, exactly like the Manual Validation path. Every member of
+    // `group` is assumed already individually validated by the
     // caller (OcrAutoMigrationHostedService marks an invalid member Failed on its own and excludes
     // it before calling this) - mandatory-field validation does not happen here.
+    //
+    // Redesigned again 2026-12-06 (finalized requirements: "Independent and Sequential Processing",
+    // "Both Manual Validation and Auto Migration should use the same common preparation logic") -
+    // each still-missing split rangeValue is now prepared and submitted one at a time via
+    // MigrationService.PrepareAndSubmitSplitValueAsync, the exact same shared preparation path
+    // ProcessReadyForMigrationBatchAsync (Manual Validation) uses. A preparation failure for one
+    // rangeValue is logged and simply excluded from the returned ids - it never throws, so it never
+    // blocks any other rangeValue in this same group from being created/submitted, and the
+    // OcrExtractionRecord it belongs to stays eligible for an automatic retry on a later poll tick
+    // (see OcrAutoMigrationHostedService.FinalizeOneAsync's own "still missing" check).
     public async Task<IReadOnlyList<int>> CreateMigrationRecordsForOcrExtractionGroupAsync(IReadOnlyList<OcrExtractionRecord> group, CancellationToken cancellationToken = default)
     {
         if (group.Count == 0)
@@ -1472,7 +1624,7 @@ public class ManualValidationService : IManualValidationService
         // re-batching a still-RetryPending member alongside new arrivals) is always safe to call
         // again.
         var requestNumbers = group.Select(o => o.RequestNumber).Distinct().ToList();
-        var existingCombinations = (await _context.MigrationRecordTitles
+        var existingCombinations = (await _context.MigrationRecordTitles.AsNoTracking()
             .Where(t => requestNumbers.Contains(t.RequestNumber))
             .Select(t => new { t.RequestNumber, t.RangeEntryNumber })
             .ToListAsync(cancellationToken))
@@ -1490,9 +1642,7 @@ public class ManualValidationService : IManualValidationService
         // Monitoring rather than merging into this one.
         var migrationBatchId = Guid.NewGuid();
 
-        var parentsByRangeValue = new Dictionary<string, MigrationRecord>();
-        var instancesByKey = new Dictionary<(string RangeValue, string EntryNumbersCsv), MigrationRecordInstance>();
-        var touchedParents = new HashSet<MigrationRecord>();
+        var byRangeValue = new Dictionary<string, List<TitleSubmission>>();
 
         foreach (var ocrRecord in group)
         {
@@ -1508,6 +1658,9 @@ public class ManualValidationService : IManualValidationService
             var titleSubmission = new TitleSubmission(
                 RequestNumber: ocrRecord.RequestNumber,
                 OcrExtractionRecordId: ocrRecord.Id,
+                RdCode: ocrRecord.RdCode!,
+                RdName: ocrRecord.RdName!,
+                EntryNumberRangeCsv: ocrRecord.EntryNumberRange,
                 EntryNumbersCsv: ocrRecord.EntryNumbersCsv,
                 Title: ocrRecord.TitleNumber,
                 TitleType: ocrRecord.TitleType,
@@ -1519,43 +1672,51 @@ public class ManualValidationService : IManualValidationService
 
             foreach (var rangeValue in missingRangeValues)
             {
-                GetOrCreateMigrationRecordWithTitle(
-                    parentsByRangeValue,
-                    instancesByKey,
-                    rdCode: ocrRecord.RdCode!,
-                    rdName: ocrRecord.RdName!,
-                    rangeValue: rangeValue!,
-                    entryNumberRangeCsv: ocrRecord.EntryNumberRange,
-                    migrationBatchId: migrationBatchId,
-                    migrationType: Models.Enums.MigrationType.AutomatedOcr,
-                    processedByUserId: null,
-                    // No logged-in user initiates this path (OcrAutoMigrationHostedService runs
-                    // with no HttpContext) - "Processed By" shows "System" rather than staying
-                    // blank, 2026-12-02.
-                    processedByUsername: "System",
-                    title: titleSubmission,
-                    documentTypeLookup: documentTypeLookup,
-                    // "Others" documents are recorded but excluded from the Migration API request
-                    // (client-confirmed, 2026-12-05) on this Automated/OCR path only.
-                    excludeOthersFromSubmission: true);
+                var key = rangeValue ?? string.Empty;
+                if (!byRangeValue.TryGetValue(key, out var list))
+                {
+                    list = new List<TitleSubmission>();
+                    byRangeValue[key] = list;
+                }
 
-                touchedParents.Add(parentsByRangeValue[rangeValue!]);
+                list.Add(titleSubmission);
             }
         }
 
-        try
+        var touchedParentIds = new List<int>();
+        foreach (var (rangeValue, titles) in byRangeValue)
         {
-            await _context.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-            // UK_MigrationRecordTitles_01 caught a concurrent duplicate - defense-in-depth
-            // backstop for a genuine race (e.g. two overlapping poll ticks, or a near-simultaneous
-            // Manual Validation click for the same real-world combination).
-            throw new ConflictException("Migration records for this OCR Extraction Record already exist.");
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var builtRecord = BuildMigrationRecordForRangeValue(
+                rangeValue,
+                titles,
+                migrationBatchId,
+                Models.Enums.MigrationType.AutomatedOcr,
+                processedByUserId: null,
+                // No logged-in user initiates this path (OcrAutoMigrationHostedService runs with
+                // no HttpContext) - "Processed By" shows "System" rather than staying blank,
+                // 2026-12-02.
+                processedByUsername: "System",
+                documentTypeLookup,
+                // "Others" documents are recorded but excluded from the Migration API request
+                // (client-confirmed, 2026-12-05) on this Automated/OCR path only.
+                excludeOthersFromSubmission: true);
+
+            var result = await _migrationService.PrepareAndSubmitSplitValueAsync(builtRecord, cancellationToken);
+            if (result.Success)
+            {
+                touchedParentIds.Add(result.MigrationRecordId!.Value);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "CreateMigrationRecordsForOcrExtractionGroupAsync: preparation failed for Entry Number '{RangeValue}' (RequestNumbers {RequestNumbers}): {Reason}",
+                    rangeValue, string.Join(',', titles.Select(t => t.RequestNumber).Distinct()), result.FailureReason);
+            }
         }
 
-        return touchedParents.Select(m => m.Id).ToList();
+        return touchedParentIds;
     }
 
     // Matching is staged per the acceptance criteria:

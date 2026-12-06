@@ -1,4 +1,5 @@
 using DCT_SD.Configuration;
+using DCT_SD.Helpers;
 using DCT_SD.Helpers.Exceptions;
 using DCT_SD.Models.Entities;
 using DCT_SD.Models.Enums;
@@ -215,11 +216,19 @@ public class OcrAutoMigrationHostedService : BackgroundService
 
         try
         {
-            await manualValidationService.CreateMigrationRecordsForOcrExtractionGroupAsync(validGroup, cancellationToken);
+            // CreateMigrationRecordsForOcrExtractionGroupAsync already calls
+            // MigrationService.PrepareAndSubmitSplitValueAsync (which itself calls
+            // InitiateMigrationAsync) for every split value it successfully prepares this tick - its
+            // returned ids are captured here and excluded from FinalizeOneAsync's own resubmit query
+            // below, so a value that just failed its ONE attempt this tick (left RetryPending) isn't
+            // immediately resubmitted a second time in the same tick; it naturally waits for the
+            // next poll interval, same cadence every other RetryPending record already follows.
+            var justPreparedIds = await manualValidationService.CreateMigrationRecordsForOcrExtractionGroupAsync(validGroup, cancellationToken);
+            var justPreparedIdSet = justPreparedIds.ToHashSet();
 
             foreach (var ocrRecord in validGroup)
             {
-                await FinalizeOneAsync(context, migrationService, ocrRecord.Id, cancellationToken);
+                await FinalizeOneAsync(context, migrationService, ocrRecord.Id, justPreparedIdSet, cancellationToken);
             }
         }
         catch (Exception ex)
@@ -249,13 +258,12 @@ public class OcrAutoMigrationHostedService : BackgroundService
         || string.IsNullOrWhiteSpace(ocrRecord.TitleSequence);
 
     // Finalizes ONE OcrExtractionRecord's own AutoMigrationStatus after its batch's migration
-    // records have been created - unchanged semantics from before this redesign, just rerouted
-    // through MigrationRecordTitles (which now carries OcrExtractionRecordId) and each title's own
-    // MigrationRecordInstance (which now carries ProcessingStatus), since neither lives directly
-    // on MigrationRecords anymore. One OcrExtractionRecord can still correspond to more than one
-    // MigrationRecordTitle row (its own EntryNumberRange can split into several range values, each
-    // landing in its own parent/instance) - every one of them is checked here, same as before.
-    private static async Task FinalizeOneAsync(ApplicationDbContext context, IMigrationService migrationService, int id, CancellationToken cancellationToken)
+    // records have been created - rerouted through MigrationRecordTitles (which carries
+    // OcrExtractionRecordId) and each title's own MigrationRecord (which carries ProcessingStatus).
+    // One OcrExtractionRecord can still correspond to more than one MigrationRecordTitle row (its
+    // own EntryNumberRange can split into several range values, each landing in its own parent
+    // MigrationRecord) - every one of them is checked here, same as before.
+    private static async Task FinalizeOneAsync(ApplicationDbContext context, IMigrationService migrationService, int id, IReadOnlySet<int> justPreparedIds, CancellationToken cancellationToken)
     {
         // Resubmits every MigrationRecord parent tied to this OcrExtractionRecord that's still
         // outstanding (not just ones just created) - on a retry tick it returns none at all, since
@@ -265,10 +273,20 @@ public class OcrAutoMigrationHostedService : BackgroundService
         // ProcessingStatus = RetryPending says it's eligible. Full reuse of the exact same
         // sequential, per-record-isolated API-calling path every Manual-Validation-origin
         // MigrationRecord already goes through.
+        //
+        // justPreparedIds excludes any MigrationRecord CreateMigrationRecordsForOcrExtractionGroupAsync
+        // itself just prepared AND submitted this very tick (added 2026-12-06, finalized
+        // requirements verification pass: "does not submit the same prepared MigrationRecord twice
+        // through PrepareAndSubmitSplitValueAsync and FinalizeOneAsync") - without this, a split
+        // value whose very first API attempt (inside PrepareAndSubmitSplitValueAsync) just failed
+        // and left it RetryPending would be immediately resubmitted a second time in this SAME tick
+        // by the query below, instead of waiting for the next poll interval like every other
+        // RetryPending record already does.
         var outstandingParentIds = await context.MigrationRecordTitles.AsNoTracking()
             .Where(t => t.OcrExtractionRecordId == id
-                && (t.MigrationRecordInstance.ProcessingStatus == null || t.MigrationRecordInstance.ProcessingStatus == MigrationProcessingStatus.RetryPending))
-            .Select(t => t.MigrationRecordInstance.MigrationRecordId)
+                && !justPreparedIds.Contains(t.MigrationRecordId)
+                && (t.MigrationRecord.ProcessingStatus == null || t.MigrationRecord.ProcessingStatus == MigrationProcessingStatus.RetryPending))
+            .Select(t => t.MigrationRecordId)
             .Distinct()
             .ToListAsync(cancellationToken);
 
@@ -289,9 +307,24 @@ public class OcrAutoMigrationHostedService : BackgroundService
         // checked here - it's left for a human to resolve via the existing manual Reprocess button
         // on Migration Monitoring instead, independent of this flag.
         var stillRetryingCount = await context.MigrationRecordTitles.AsNoTracking()
-            .CountAsync(t => t.OcrExtractionRecordId == id && t.MigrationRecordInstance.ProcessingStatus == MigrationProcessingStatus.RetryPending, cancellationToken);
+            .CountAsync(t => t.OcrExtractionRecordId == id && t.MigrationRecord.ProcessingStatus == MigrationProcessingStatus.RetryPending, cancellationToken);
 
-        if (stillRetryingCount == 0)
+        // Added 2026-12-06 (finalized requirements: "Apply the same logic to Auto Migration" /
+        // "subsequent polling... processes only outstanding split values") - a split Entry Number
+        // Range value whose preparation itself never even created a MigrationRecordTitles row (e.g.
+        // the image copy failed) is invisible to stillRetryingCount above, which only counts
+        // EXISTING rows stuck at RetryPending. Without this, such a value could be marked Completed
+        // while one of its own split values was never actually attempted again.
+        var ocrRecord = await context.OcrExtractionRecords.AsNoTracking().FirstOrDefaultAsync(o => o.Id == id, cancellationToken);
+        var attemptedRangeValues = await context.MigrationRecordTitles.AsNoTracking()
+            .Where(t => t.OcrExtractionRecordId == id)
+            .Select(t => t.RangeEntryNumber ?? string.Empty)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+        var expectedRangeValues = ocrRecord is null ? new List<string?>() : EntryNumberCsvParser.Split(ocrRecord.EntryNumberRange);
+        var missingRangeValueCount = expectedRangeValues.Count(v => !attemptedRangeValues.Contains(v ?? string.Empty));
+
+        if (stillRetryingCount == 0 && missingRangeValueCount == 0)
         {
             await context.OcrExtractionRecords
                 .Where(o => o.Id == id)
@@ -302,11 +335,15 @@ public class OcrAutoMigrationHostedService : BackgroundService
         }
         else
         {
+            var reason = missingRangeValueCount > 0
+                ? $"{missingRangeValueCount} split Entry Number value(s) have not yet been prepared for migration - will retry."
+                : $"{stillRetryingCount} Migration Record(s) created from this record have not completed successfully yet - see Migration Monitoring for details.";
+
             await context.OcrExtractionRecords
                 .Where(o => o.Id == id)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(o => o.AutoMigrationStatus, MigrationProcessingStatus.RetryPending)
-                    .SetProperty(o => o.AutoMigrationLastFailureReason, $"{stillRetryingCount} Migration Record(s) created from this record have not completed successfully yet - see Migration Monitoring for details."),
+                    .SetProperty(o => o.AutoMigrationLastFailureReason, reason),
                     cancellationToken);
         }
     }

@@ -225,8 +225,8 @@ public class ManualValidationController : Controller
     {
         try
         {
-            var recordIds = await _manualValidationService.MarkReadyForMigrationAsync(id, cancellationToken);
-            if (recordIds.Count == 0)
+            var batch = await _manualValidationService.MarkReadyForMigrationAsync(id, cancellationToken);
+            if (batch is null)
             {
                 // Nothing left at all (every combination already attempted) - redirect silently,
                 // same destination as the "just queued everything" case below.
@@ -235,15 +235,15 @@ public class ManualValidationController : Controller
 
             _backgroundTaskQueue.Enqueue(async (services, ct) =>
             {
-                var migrationService = services.GetRequiredService<IMigrationService>();
+                var manualValidationService = services.GetRequiredService<IManualValidationService>();
                 var logger = services.GetRequiredService<ILogger<ManualValidationController>>();
                 try
                 {
-                    await migrationService.ProcessEntryNumbersSequentiallyAsync(recordIds, ct);
+                    await manualValidationService.ProcessReadyForMigrationBatchAsync(batch, ct);
                 }
                 catch (Exception ex)
                 {
-                    logger.LogError(ex, "Background migration processing failed for MigrationRecord ids {Ids}.", string.Join(',', recordIds));
+                    logger.LogError(ex, "Background Ready for Migration processing failed for record {Id}.", id);
                 }
             });
 

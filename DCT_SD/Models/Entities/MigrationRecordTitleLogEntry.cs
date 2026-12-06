@@ -12,6 +12,6 @@ public class MigrationRecordTitleLogEntry
     public DateTime Log_Date { get; set; }
     public string Log_Activity { get; set; } = string.Empty;
     public int? Id { get; set; }
-    public int? MigrationRecordInstanceId { get; set; }
+    public int? MigrationRecordId { get; set; }
     public string? MigrationStatus { get; set; }
 }
