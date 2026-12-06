@@ -1449,11 +1449,44 @@ public class ManualValidationService : IManualValidationService
         var parentsByRangeValue = new Dictionary<string, MigrationRecord>();
         var createdGroups = new HashSet<(string RangeValue, string EntryNumbersCsv)>();
 
+        // Confirmed 2026-12-06 (client bug report): RdFetchApiClient.MergeEntryAsync writes an
+        // identical, already-combined DocumentsJson onto every sibling row in a merge while
+        // leaving each row's own EntryNumbersCsv distinct, so two "distinct EntryNumbersCsv"
+        // groups under this same rangeValue can hold the same physical documents. Scanning every
+        // title's flags up front - rather than only the group being processed - means a document
+        // flagged duplicate on just ONE merged sibling's own copy (SetDocumentDuplicateFlagAsync
+        // only ever writes back to the single owning instance, by design) is excluded from
+        // submission everywhere it appears under this rangeValue, not only from that one sibling's
+        // own group.
+        var duplicateFlaggedIdentityKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var title in titles)
+        {
+            foreach (var item in ParseDocumentItems(title.DocumentsJson))
+            {
+                if (item.IsDuplicate == 1)
+                {
+                    var key = DocumentIdentityKey(item);
+                    if (!string.IsNullOrWhiteSpace(key))
+                    {
+                        duplicateFlaggedIdentityKeys.Add(key);
+                    }
+                }
+            }
+        }
+
+        // Same physical-identity dedup as the display side's BuildCombinedDocuments, scoped to
+        // this one rangeValue call - keeps the same merge artifact above from creating a second
+        // MigrationDocument row (and a second staged file copy) for a document that's already been
+        // materialized under an earlier group sharing this rangeValue.
+        var addedDocumentIdentityKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var title in titles)
         {
             GetOrCreateMigrationRecordWithTitle(
                 parentsByRangeValue,
                 createdGroups,
+                duplicateFlaggedIdentityKeys,
+                addedDocumentIdentityKeys,
                 rdCode: title.RdCode,
                 rdName: title.RdName,
                 rangeValue: rangeValue,
@@ -1489,6 +1522,8 @@ public class ManualValidationService : IManualValidationService
     private void GetOrCreateMigrationRecordWithTitle(
         Dictionary<string, MigrationRecord> parentsByRangeValue,
         HashSet<(string RangeValue, string EntryNumbersCsv)> createdGroups,
+        HashSet<string> duplicateFlaggedIdentityKeys,
+        HashSet<string> addedDocumentIdentityKeys,
         string rdCode,
         string rdName,
         string rangeValue,
@@ -1541,9 +1576,27 @@ public class ManualValidationService : IManualValidationService
             // app actually prepares the migration payload - while staying untouched in the source's
             // own DocumentsJson and in the verbatim DocumentJson copy above. CodeLookupId is left
             // null exactly when DocumentName is still "OTHERS".
-            var documentItems = ParseDocumentItems(title.DocumentsJson).Where(d => d.IsDuplicate != 1).ToList();
+            var documentItems = ParseDocumentItems(title.DocumentsJson);
             foreach (var item in documentItems)
             {
+                var identityKey = DocumentIdentityKey(item);
+
+                // Already materialized under this rangeValue by an earlier group (the
+                // merge-duplication artifact documented above, in BuildMigrationRecordForRangeValue)
+                // - keep only the first MigrationDocument row for this physical document.
+                if (!string.IsNullOrWhiteSpace(identityKey) && !addedDocumentIdentityKeys.Add(identityKey))
+                {
+                    continue;
+                }
+
+                // Excluded if flagged duplicate on THIS group's own copy, or on any other merged
+                // sibling's copy of the same physical document (see duplicateFlaggedIdentityKeys'
+                // own comment).
+                if (item.IsDuplicate == 1 || (!string.IsNullOrWhiteSpace(identityKey) && duplicateFlaggedIdentityKeys.Contains(identityKey)))
+                {
+                    continue;
+                }
+
                 var documentName = item.DocumentId ?? item.DocumentTypeCode ?? string.Empty;
                 var resolvedCodeLookupId = documentTypeLookup.TryGetValue(documentName, out var codeLookupId) ? codeLookupId : (int?)null;
                 var isOthers = resolvedCodeLookupId is null;
@@ -1927,27 +1980,36 @@ public class ManualValidationService : IManualValidationService
     {
         var combined = new List<(DocumentJsonItem Item, int OwnerRecordId)>();
 
-        // Confirmed 2026-12-06 (client bug report: merging two records into one Entry Number via
-        // Save's "Entry Number" field edit, which triggers RdFetchApiClient.MergeEntryAsync, left
-        // every row in the merge carrying the SAME already-combined DocumentsJson, but each row's
-        // own EntryNumbersCsv value untouched/still distinct - so two "distinct EntryNumbersCsv"
-        // instances ended up holding byte-identical document sets, which the loop below used to
-        // count once per instance (double-counting every document in the merged set). Tracks raw
-        // DocumentsJson text already included so a later instance whose content exactly duplicates
-        // an earlier one contributes nothing further - this is purely an additional safety net on
-        // top of the existing per-EntryNumbersCsv dedup above; it never discards a genuinely
-        // distinct document set, only an exact, whole-content repeat.
-        var seenDocumentSets = new HashSet<string>(StringComparer.Ordinal);
+        // Confirmed 2026-12-06 (client bug report): merging two records into one Entry Number via
+        // Save's "Entry Number" field edit triggers RdFetchApiClient.MergeEntryAsync, which writes
+        // an identical, already-combined DocumentsJson onto every row in the merge while leaving
+        // each row's own EntryNumbersCsv value distinct/untouched - so two "distinct EntryNumbersCsv"
+        // instances end up holding the same physical documents. A whole-DocumentsJson-string dedup
+        // is too fragile for this: the instant any one item is edited on just one of the merged
+        // rows' own copies (e.g. the Duplicate checkbox - SetDocumentDuplicateFlagAsync only writes
+        // back to the single owning instance, by design, same as every other correction), that
+        // row's DocumentsJson no longer matches the other's byte-for-byte and the double-count
+        // returns. Deduping per DOCUMENT via DocumentIdentityKey instead (the document's own
+        // physical ImagePath - see its own comment - which mutable fields like IsDuplicate never
+        // touch) survives that: the same physical document staged under the same merged Entry
+        // Number is recognized as one real document regardless of which row's copy of it is edited
+        // later. Keeps the first instance encountered (lowest Id, same "representative" convention
+        // used everywhere else here) for any identity key seen more than once, so every later
+        // correction keeps consistently resolving against that same chosen copy.
+        var seenDocumentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var instance in PartitionIntoProcessingInstances(group))
         {
             var representative = instance[0];
-            var json = representative.DocumentsJson;
-            if (!string.IsNullOrWhiteSpace(json) && !seenDocumentSets.Add(json))
+            foreach (var item in ParseDocumentItems(representative.DocumentsJson))
             {
-                continue;
-            }
+                var key = DocumentIdentityKey(item);
+                if (!string.IsNullOrWhiteSpace(key) && !seenDocumentKeys.Add(key))
+                {
+                    continue;
+                }
 
-            combined.AddRange(ParseDocumentItems(json).Select(item => (item, representative.Id)));
+                combined.Add((item, representative.Id));
+            }
         }
 
         return combined
