@@ -510,6 +510,18 @@ public class MigrationService : IMigrationService
             .Include(r => r.Titles)
             .FirstAsync(r => r.Id == id, cancellationToken);
 
+        // The ExecuteUpdateAsync claim above bypasses the change tracker (it's a direct SQL
+        // UPDATE), so if `id` was already tracked by this same DbContext - e.g. just Add()-ed by
+        // PrepareAndSubmitSplitValueAsync in this same scope, right before calling here - EF
+        // Core's identity resolution returns that existing tracked instance as-is above, without
+        // refreshing its scalar properties from the database. Without this reload, `tracked`
+        // would still show its pre-claim values (ProcessingStatus = null), which would fail
+        // ProcessMigrationGroupAsync's own claim check below and make it bail out silently -
+        // never calling the API, never recording a failure reason, leaving the record stuck at
+        // Processing forever. Reloading here makes `tracked` reflect the claim exactly, whether
+        // or not it was already tracked.
+        await _context.Entry(tracked).ReloadAsync(cancellationToken);
+
         await ProcessMigrationGroupAsync(tracked, isExplicitReprocess: false, cancellationToken);
     }
 
@@ -1960,6 +1972,11 @@ public class MigrationService : IMigrationService
             .Include(r => r.Titles)
             .FirstAsync(r => r.Id == id, cancellationToken);
 
+        // Same reasoning as InitiateMigrationAsync's identical reload above - the ExecuteUpdateAsync
+        // claim bypasses the change tracker, so this guards against the same stale-tracked-instance
+        // hazard if `id` is ever already tracked by this context when Reprocess is called.
+        await _context.Entry(tracked).ReloadAsync(cancellationToken);
+
         await ProcessMigrationGroupAsync(tracked, isExplicitReprocess: true, cancellationToken);
 
         var refNo = tracked.Titles.OrderBy(t => t.Id).Select(t => t.RequestNumber).FirstOrDefault() ?? string.Empty;
@@ -2234,7 +2251,11 @@ public class MigrationService : IMigrationService
                     DestinationPath = d.DestinationPath,
                     SizeBytes = d.SizeBytes,
                     DocumentType = d.CodeLookup?.Name,
-                    SourceImagePath = d.SourceImagePath,
+                    // Shows the PHILARIS-RD staged copy actually submitted to the Migration API
+                    // (same precedence as the real submission at :780), not the original network
+                    // share path - falls back to SourceImagePath only if staging was never
+                    // configured/never happened for this document.
+                    SourceImagePath = d.StagedImagePath ?? d.SourceImagePath,
                     // Document-level value (MigrationDocuments.TargetSystemValidation) - independent
                     // of the parent record's own value at r.TargetSystemValidation.
                     TargetSystemValidation = d.TargetSystemValidation,

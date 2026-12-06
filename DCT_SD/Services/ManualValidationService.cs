@@ -1926,10 +1926,28 @@ public class ManualValidationService : IManualValidationService
     private static List<(DocumentJsonItem Item, int OwnerRecordId)> BuildCombinedDocuments(List<ManualValidationRequest> group)
     {
         var combined = new List<(DocumentJsonItem Item, int OwnerRecordId)>();
+
+        // Confirmed 2026-12-06 (client bug report: merging two records into one Entry Number via
+        // Save's "Entry Number" field edit, which triggers RdFetchApiClient.MergeEntryAsync, left
+        // every row in the merge carrying the SAME already-combined DocumentsJson, but each row's
+        // own EntryNumbersCsv value untouched/still distinct - so two "distinct EntryNumbersCsv"
+        // instances ended up holding byte-identical document sets, which the loop below used to
+        // count once per instance (double-counting every document in the merged set). Tracks raw
+        // DocumentsJson text already included so a later instance whose content exactly duplicates
+        // an earlier one contributes nothing further - this is purely an additional safety net on
+        // top of the existing per-EntryNumbersCsv dedup above; it never discards a genuinely
+        // distinct document set, only an exact, whole-content repeat.
+        var seenDocumentSets = new HashSet<string>(StringComparer.Ordinal);
         foreach (var instance in PartitionIntoProcessingInstances(group))
         {
             var representative = instance[0];
-            combined.AddRange(ParseDocumentItems(representative.DocumentsJson).Select(item => (item, representative.Id)));
+            var json = representative.DocumentsJson;
+            if (!string.IsNullOrWhiteSpace(json) && !seenDocumentSets.Add(json))
+            {
+                continue;
+            }
+
+            combined.AddRange(ParseDocumentItems(json).Select(item => (item, representative.Id)));
         }
 
         return combined
