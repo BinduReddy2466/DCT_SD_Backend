@@ -60,7 +60,7 @@
                         <td class="cell-wrap">@(item.ReasonForFailing ?? "—")</td>
                         <td><status-badge status="@StatusDisplay.SdStatusToDisplay(item.SdStatus)"></status-badge></td>
                         <td>@(item.TargetSystemActivationStatus ?? "—")</td>
-                        <td>@(item.MigrationType is null ? "—" : StatusDisplay.MigrationTypeToDisplay(item.MigrationType))</td>
+                        <td>@(StatusDisplay.MigrationOriginToDisplay(item.MigrationType) ?? "—")</td>
                         <td>@(item.ProcessedBy ?? "—")</td>
                         <td>
                             @if (!item.CanView)

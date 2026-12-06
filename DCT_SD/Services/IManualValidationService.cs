@@ -59,13 +59,13 @@ public interface IManualValidationService
 
     // Added 2026-12-01 (automated migration of successfully extracted OCR records) - the direct
     // OcrExtractionRecord equivalent of MarkReadyForMigrationAsync above, called only by
-    // OcrAutoMigrationHostedService, never from a controller/human action. No sibling-group
-    // concept here (unlike Manual Validation, each OcrExtractionRecord is claimed and processed
-    // independently by the hosted service) - creates one MigrationRecord per missing split Entry
-    // Number Range value for THIS record's own RequestNumber, MigrationType = AutomatedOcr,
-    // reusing the exact same document-parsing/combination-math helpers as the Manual Validation
-    // path. Throws BusinessValidationException (permanent, non-retryable per caller) if mandatory
-    // fields are missing, ConflictException on a genuine duplicate-creation race. Returns the
-    // newly created MigrationRecord ids (empty if every combination already existed).
-    Task<IReadOnlyList<int>> CreateMigrationRecordsForOcrExtractionAsync(OcrExtractionRecord ocrRecord, CancellationToken cancellationToken = default);
+    // OcrAutoMigrationHostedService, never from a controller/human action. Redesigned 2026-12-05:
+    // takes a GROUP of already-individually-validated OcrExtractionRecords sharing one (RdCode,
+    // EntryNumberRange), batched together by the hosted service within one poll tick - every
+    // Title landing on the same Entry Number in that tick collapses into one shared MigrationRecord
+    // parent + MigrationRecordInstance(s), same as Manual Validation's own sibling-group pattern.
+    // Reuses the exact same document-parsing/combination-math helpers as that path.
+    // ConflictException on a genuine duplicate-creation race. Returns the touched/created
+    // MigrationRecord parent ids (empty if every combination already existed).
+    Task<IReadOnlyList<int>> CreateMigrationRecordsForOcrExtractionGroupAsync(IReadOnlyList<OcrExtractionRecord> group, CancellationToken cancellationToken = default);
 }

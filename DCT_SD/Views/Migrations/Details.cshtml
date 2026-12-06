@@ -10,7 +10,7 @@
     var isSystemMigration = Model.MigrationType == "SystemMigration";
     // Model.MigrationStatus is already the final display text (MigrationService.DisplayMigrationStatus).
     var migrationStatusDisplay = Model.MigrationStatus;
-    var migrationTypeDisplay = Model.MigrationType is null ? null : StatusDisplay.MigrationTypeToDisplay(Model.MigrationType);
+    var migrationTypeDisplay = StatusDisplay.MigrationOriginToDisplay(Model.MigrationType);
     // Failed and RetryPending both display as the same "Failed Migration" consolidated status
     // (ConsolidatedMigrationStatus) - Reprocess is the only way left to retry either, now that
     // Initiate Migration no longer exists on this page (client requirement, 2026-11-27).

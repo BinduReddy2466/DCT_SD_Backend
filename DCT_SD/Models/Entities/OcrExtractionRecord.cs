@@ -48,5 +48,7 @@ public class OcrExtractionRecord
 
     public FetchRun? FetchRun { get; set; }
     public ICollection<ManualValidationRequest> ManualValidationRequests { get; set; } = new List<ManualValidationRequest>();
-    public ICollection<MigrationRecord> MigrationRecords { get; set; } = new List<MigrationRecord>();
+    // Redesigned 2026-12-05: OcrExtractionRecordId now lives on MigrationRecordTitle (one row per
+    // Title Sequence), not on MigrationRecord directly - see MigrationRecordTitle.cs.
+    public ICollection<MigrationRecordTitle> MigrationRecordTitles { get; set; } = new List<MigrationRecordTitle>();
 }

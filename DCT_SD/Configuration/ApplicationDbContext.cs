@@ -22,8 +22,13 @@ public class ApplicationDbContext : DbContext
     public DbSet<OcrExtractionRecord> OcrExtractionRecords => Set<OcrExtractionRecord>();
     public DbSet<ManualValidationRequest> ManualValidationRequests => Set<ManualValidationRequest>();
     public DbSet<MigrationRecord> MigrationRecords => Set<MigrationRecord>();
+    public DbSet<MigrationRecordInstance> MigrationRecordInstances => Set<MigrationRecordInstance>();
+    public DbSet<MigrationRecordTitle> MigrationRecordTitles => Set<MigrationRecordTitle>();
     public DbSet<MigrationDocument> MigrationDocuments => Set<MigrationDocument>();
     public DbSet<MigrationRecordLogEntry> MigrationRecordLogEntries => Set<MigrationRecordLogEntry>();
+    public DbSet<MigrationRecordInstanceLogEntry> MigrationRecordInstanceLogEntries => Set<MigrationRecordInstanceLogEntry>();
+    public DbSet<MigrationRecordTitleLogEntry> MigrationRecordTitleLogEntries => Set<MigrationRecordTitleLogEntry>();
+    public DbSet<OcrExtractionRecordLogEntry> OcrExtractionRecordLogEntries => Set<OcrExtractionRecordLogEntry>();
     public DbSet<EmptyFolderRecord> EmptyFolderRecords => Set<EmptyFolderRecord>();
     public DbSet<FailedExtractionRecord> FailedExtractionRecords => Set<FailedExtractionRecord>();
     public DbSet<CodeLookup> CodeLookups => Set<CodeLookup>();

@@ -25,11 +25,17 @@ public class MigrationDocumentConfiguration : IEntityTypeConfiguration<Migration
         // length would silently truncate (SQL error 2628) and fail the whole migration save.
         builder.Property(d => d.DestinationPath);
         builder.Property(d => d.SourceImagePath).HasMaxLength(500);
+        builder.Property(d => d.StagedImagePath).HasMaxLength(500);
         builder.Property(d => d.ReasonForFailing).HasMaxLength(500);
         builder.Property(d => d.TargetSystemValidation).HasMaxLength(100);
 
-        builder.HasIndex(d => d.MigrationRecordId);
-        builder.HasIndex(d => new { d.MigrationRecordId, d.FileName }).IsUnique();
+        builder.HasIndex(d => d.MigrationRecordInstanceId);
+        // Redesigned 2026-12-05: scoped per MigrationRecordInstance (one per distinct
+        // EntryNumbersCsv processing instance), not per MigrationRecord - still allows the same
+        // filename to legitimately recur across two different instances under one Entry Number
+        // (StageSupportingDocumentImages' own collision-disambiguation only needs to avoid a
+        // collision WITHIN one instance's own folder).
+        builder.HasIndex(d => new { d.MigrationRecordInstanceId, d.FileName }).IsUnique();
         builder.HasIndex(d => d.CodeLookupId);
 
         builder.HasOne(d => d.CodeLookup)

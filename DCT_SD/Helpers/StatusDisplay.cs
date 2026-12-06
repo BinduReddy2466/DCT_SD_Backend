@@ -88,6 +88,16 @@ public static class StatusDisplay
     public static string MigrationTypeToDisplay(string status) => MigrationTypeMap.GetValueOrDefault(status, status);
     public static string? MigrationTypeToApi(string? display) => MigrationTypeMap.FirstOrDefault(kv => kv.Value == display).Key;
 
+    // "Migration Type" as shown to the user (spec, 2026-12-05): Manual = came from the Manual
+    // Validation page (human review); everything else (AutomatedOcr, legacy SystemMigration) = no
+    // human intervention = System. Display-only - deliberately separate from MigrationTypeMap
+    // above, whose values double as the actual DB-persisted format for the MigrationType column
+    // (MigrationRecordConfiguration's HasConversion) - collapsing SystemMigration's own entry there
+    // to "System" would make it indistinguishable from AutomatedOcr on read-back and silently
+    // corrupt existing rows.
+    public static string? MigrationOriginToDisplay(string? migrationType) =>
+        migrationType is null ? null : migrationType == "ManualValidation" ? "Manual" : "System";
+
     public static string MigrationProcessingStatusToDisplay(string status) => MigrationProcessingStatusMap.GetValueOrDefault(status, status);
     public static string? MigrationProcessingStatusToApi(string? display) => MigrationProcessingStatusMap.FirstOrDefault(kv => kv.Value == display).Key;
 

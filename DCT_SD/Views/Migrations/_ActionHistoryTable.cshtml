@@ -1,4 +1,3 @@
-@using DCT_SD.Helpers
 @model IReadOnlyList<DCT_SD.Models.Dtos.Migrations.MigrationActionHistoryDto>
 @if (Model.Count == 0)
 {
@@ -20,14 +19,13 @@ else
             <tbody>
                 @foreach (var h in Model)
                 {
-                    var historyIsSystemMigration = h.MigrationType == "SystemMigration";
-                    var historyStatusDisplay = historyIsSystemMigration
-                        ? StatusDisplay.MigrationProcessingStatusToDisplay(h.Status)
-                        : StatusDisplay.MigrationStatusToDisplay(h.Status);
+                    @* MigrationService already resolves h.Status to its final display text (2026-12-05) -
+                       each source knows unambiguously which status kind it holds, so there is no
+                       MigrationType-based guess left to make here. *@
                     <tr>
                         <td>@h.ActionDate.ToLocalDisplay().ToString("MM/dd/yyyy h:mm tt")</td>
                         <td>@h.Activity</td>
-                        <td>@(string.IsNullOrEmpty(historyStatusDisplay) ? "—" : historyStatusDisplay)</td>
+                        <td>@(string.IsNullOrEmpty(h.Status) ? "—" : h.Status)</td>
                         <td>@(h.PerformedBy ?? "—")</td>
                         <td class="cell-wrap">@(h.Remarks ?? "—")</td>
                     </tr>
