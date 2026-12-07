@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var LIVE_REFRESH_INTERVAL_MS = 20000;
+  var LIVE_REFRESH_INTERVAL_MS = 5000;
 
   // Re-initializes Bootstrap tooltips for a results container's own [data-bs-toggle="tooltip"]
   // elements (Manual Validation's truncated Entry Number column) - list-page.js's own swapResults()
