@@ -2,6 +2,23 @@
 (function () {
   'use strict';
 
+  var LIVE_REFRESH_INTERVAL_MS = 20000;
+
+  // Re-initializes Bootstrap tooltips for a results container's own [data-bs-toggle="tooltip"]
+  // elements (Manual Validation's truncated Entry Number column) - list-page.js's own swapResults()
+  // already does this for every manual search/pagination/page-size click, but that helper is
+  // private to its own IIFE (this file deliberately never touches list-page.js - see the Clear-
+  // button-fix comment below), so the auto-refresh added further down needs its own copy to keep
+  // tooltips working on rows it swaps in.
+  function reinitTooltips(container) {
+    if (!window.bootstrap) return;
+    container.querySelectorAll('[data-bs-toggle="tooltip"]').forEach(function (el) {
+      var existing = window.bootstrap.Tooltip.getInstance(el);
+      if (existing) existing.dispose();
+      new window.bootstrap.Tooltip(el);
+    });
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
     // Entry Number is a mandatory search criterion (unlike Registry of Deeds/Date From/Date To,
     // which stay optional) - block Search until it's provided, without touching list-page.js
@@ -48,6 +65,36 @@
           opt.defaultSelected = opt.value === '';
         });
       }
+    }
+
+    // Auto-refresh (client requirement, 2026-12-07: "After redirection [from Mark Ready for
+    // Migration], the list should automatically refresh to reflect the updated records without
+    // requiring the user to manually reload the page") - Mark Ready for Migration's own background
+    // processing (ManualValidationService.ProcessReadyForMigrationBatchAsync) runs independently of
+    // the redirect itself (see ManualValidationController.ReadyForMigration, which redirects as
+    // soon as the batch is queued, not once it finishes), so a record the user just submitted can
+    // still be on-screen for a while after landing back here. Same polling approach Dashboard
+    // already uses for the identical "without requiring the user to refresh the page" requirement
+    // (no SignalR/WebSockets anywhere in this app) - re-fetches the exact page/filter currently on
+    // screen through the same Results endpoint list-page.js itself uses (form's own action +
+    // window.location.search, which list-page.js keeps in sync via pushState), skipping a tick
+    // entirely whenever a manual search/pagination/page-size click is already in flight (aria-busy,
+    // set by list-page.js's own fetchAndSwap on this same container) rather than racing it.
+    var resultsContainer = document.getElementById('manual-validation-results');
+    var resultsUrl = form ? form.getAttribute('action') : null;
+    if (form && resultsContainer && resultsUrl) {
+      setInterval(function () {
+        if (resultsContainer.getAttribute('aria-busy') === 'true') return;
+
+        fetch(resultsUrl + window.location.search, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+          .then(function (r) { return r.ok ? r.text() : null; })
+          .then(function (html) {
+            if (html === null) return;
+            resultsContainer.innerHTML = html;
+            reinitTooltips(resultsContainer);
+          })
+          .catch(function () { /* a failed background refresh is silent - the user's last-loaded data just stays on screen */ });
+      }, LIVE_REFRESH_INTERVAL_MS);
     }
   });
 })();
