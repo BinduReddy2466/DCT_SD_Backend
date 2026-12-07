@@ -252,36 +252,36 @@ public class MigrationService : IMigrationService
         };
     }
 
-    // Title-level Migration Status (client spec, 2026-12-03): a distinct, 3-value set - unlike
-    // the Entry-level ConsolidatedMigrationStatus above (6 values, including "All Duplicate" and
-    // "Ready for Migration"), this column only ever shows N/A/Migrated/Failed Migration. "Already
-    // Associated" (ComputeTitleTargetSystemValidationAsync, computed from DCT's own migration
-    // history and independent of this record's own SdStatus/"All Duplicate" outcome) maps
-    // directly to spec item (a): "N/A - Title Record is already associated with the target Entry
-    // Record." Returns null (rendered as "—") while the record hasn't reached a Completed/Failed
-    // outcome yet - the spec defines no value for that case.
-    private static string? TitleLevelMigrationStatus(MigrationProcessingStatus? processingStatus, MigrationStatus? migrationStatus, string? titleTargetSystemValidation, string alreadyAssociatedValue)
+    // Title-level Migration Status (client bug report, 2026-12-07: "must reflect the individual
+    // title's API-returned outcome, independently of the parent ProcessingStatus and supporting
+    // document failures") - a pure function of this title's own TitleTargetSystemValidation alone,
+    // never the record's ProcessingStatus/document outcome or the title's own legacy MigrationStatus
+    // enum (both deliberately dropped from this computation - see git history for the prior
+    // ProcessingStatus-coupled version). Mapping (client-confirmed): the already-associated value
+    // (e.g. "Already Associated") -> "N/A"; the first-time-association value (e.g. "Associated")
+    // -> "Migrated"; any OTHER non-blank value the API actually returned -> "Failed Migration" (an
+    // explicit title-level failure signal, same existing label used elsewhere); no value at all
+    // (this title has never had a confirmed status, or its previous one was correctly preserved by
+    // ProcessMigrationGroupAsync's own preservation rules) -> null (rendered as "—") - never assumed
+    // to be a successful association.
+    private static string? TitleLevelMigrationStatus(string? titleTargetSystemValidation, string alreadyAssociatedValue, string newAssociationValue)
     {
+        if (string.IsNullOrWhiteSpace(titleTargetSystemValidation))
+        {
+            return null;
+        }
+
         if (titleTargetSystemValidation == alreadyAssociatedValue)
         {
             return "N/A";
         }
 
-        if (processingStatus.HasValue)
+        if (titleTargetSystemValidation == newAssociationValue)
         {
-            return processingStatus.Value switch
-            {
-                MigrationProcessingStatus.Completed => "Migrated",
-                MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending => "Failed Migration",
-                _ => null,
-            };
+            return "Migrated";
         }
 
-        return migrationStatus switch
-        {
-            MigrationStatus.MigratedToExisting or MigrationStatus.MigratedAsNew => "Migrated",
-            _ => null,
-        };
+        return "Failed Migration";
     }
 
     // Both OcrExtractionRecords.EntryNumberRange and ManualValidationRequests.EntryNumberRange
@@ -419,7 +419,8 @@ public class MigrationService : IMigrationService
         }
 
         var alreadyAssociatedTitleValue = _configuration["TargetSystemValidation:ExistingTitleValue"] ?? "Already Associated";
-        return MapToDetail(record, representativeTitle, titleRecords, recordHistoryLog, titleHistoryLog, ocrExtractionHistoryLog, isTargetRdNotIdentified, canMarkReadyForMigration, canTriggerReadyForMigration, canReadyForMigrationSystem, userActions, manualValidationActions, alreadyAssociatedTitleValue);
+        var newAssociationTitleValue = _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
+        return MapToDetail(record, representativeTitle, titleRecords, recordHistoryLog, titleHistoryLog, ocrExtractionHistoryLog, isTargetRdNotIdentified, canMarkReadyForMigration, canTriggerReadyForMigration, canReadyForMigrationSystem, userActions, manualValidationActions, alreadyAssociatedTitleValue, newAssociationTitleValue);
     }
 
     // Streams a supporting document's image straight from disk. Prefers StagedImagePath - this
@@ -738,16 +739,11 @@ public class MigrationService : IMigrationService
                 record.TargetSystemActivationStatus = "Activated";
                 record.LastFailureReason = invalidReasons.Count > 0 ? Truncate(string.Join(" ", invalidReasons), 500) : null;
 
-                // No fresh API response exists in this no-call branch to read a per-title status
-                // from (see MapTitleTargetSystemValidation, used in the branch below that actually
-                // calls the API) - falls back to DCT's own migration-history check instead.
-                foreach (var group in validGroups)
-                {
-                    foreach (var (title, _) in group.Titles)
-                    {
-                        title.TitleTargetSystemValidation = await ComputeTitleTargetSystemValidationAsync(record, title, cancellationToken);
-                    }
-                }
+                // Client bug report, 2026-12-07: no fresh API response exists in this no-call
+                // branch, so every title's own TitleTargetSystemValidation is left exactly as it
+                // already is - never recomputed from DCT's own migration history. A title's
+                // confirmed status only ever changes when a genuine API response says so (see the
+                // branch below that actually calls the API).
 
                 await _context.SaveChangesAsync(cancellationToken);
                 await RecalculateSupportingDocumentStatusAsync(record.Id, cancellationToken);
@@ -939,16 +935,16 @@ public class MigrationService : IMigrationService
                 // group's documents all failed, or had nothing left to submit, never had its
                 // status refreshed from the response at all). Looked up per Title by its own
                 // TitleSeq, not assumed to be TitleStatus[0] - a group can carry more than one
-                // Title (client-confirmed, 2026-12-04). Only applied when the response actually
-                // contains a matching titleStatus entry for that TitleSeq (corrected 2026-12-06) -
-                // a missing entry must leave the title's previously confirmed status untouched
-                // rather than being overwritten by MapTitleTargetSystemValidation's own "no match"
-                // fallback default.
+                // Title (client-confirmed, 2026-12-04). Only applied when MapTitleTargetSystemValidation
+                // returns an actual value (client bug report, 2026-12-07) - a TitleSeq missing from
+                // the response entirely, or present with no usable Status, must leave the title's
+                // previously confirmed status untouched rather than being overwritten or defaulted.
                 foreach (var (title, titleSeq) in group.Titles)
                 {
-                    if (result.Response.TitleStatus.Any(t => t.TitleSeq == titleSeq))
+                    var mapped = MapTitleTargetSystemValidation(result.Response, titleSeq);
+                    if (mapped is not null)
                     {
-                        title.TitleTargetSystemValidation = MapTitleTargetSystemValidation(result.Response, titleSeq);
+                        title.TitleTargetSystemValidation = mapped;
                     }
                 }
             }
@@ -1066,49 +1062,69 @@ public class MigrationService : IMigrationService
                 // A DIFFERENT file already sits at this name (e.g. an earlier, independent
                 // migration attempt's own document coincidentally has the same original filename) -
                 // disambiguate rather than overwrite.
-                var stem = Path.GetFileNameWithoutExtension(fileName);
-                var ext = Path.GetExtension(fileName);
-                var n = 2;
-                while (File.Exists(destPath = Path.Combine(folder, $"{stem}_{n}{ext}")))
-                {
-                    n++;
-                }
+                destPath = Path.Combine(folder, NextAvailableDisambiguatedFileName(folder, fileName));
             }
 
             File.Copy(document.SourceImagePath, destPath);
+
+            // Client bug report, 2026-12-07: FileName must describe the actual staged file -
+            // SyncDocumentJsonFromDocuments' renamedFileName and the Migration API payload both
+            // read FileName directly, never StagedImagePath, so a collision that renamed the file
+            // above must be reflected here too or they'd describe a file that was never written.
+            var actualFileName = Path.GetFileName(destPath);
+            if (!string.Equals(actualFileName, document.FileName, StringComparison.Ordinal))
+            {
+                document.FileName = actualFileName;
+            }
+
             result.Add(destPath);
         }
 
         return result;
     }
 
-    // Per-split-Entry-Number-value preparation (finalized requirements, 2026-12-06: "Independent
-    // and Sequential Processing" / "Preparation Failure Handling") - see IMigrationService's own
-    // XML comment for the full contract. `builtRecord` arrives fully populated but untracked;
-    // nothing is added to the DbContext until staging has already succeeded, so an ordinary
-    // preparation failure leaves nothing in the database to roll back.
+    // Trailing "_<digits>" already present on every generated document file name (e.g.
+    // "DOC409_Loan Purchase Agreement_1.jpg" - see NextSequenceForRealDocuments' own naming
+    // convention). Client bug report, 2026-12-07: a collision used to blindly append another
+    // "_<n>" to the whole stem regardless of this existing suffix, producing "_1_2.jpg" instead of
+    // a single sequential number. Continues that SAME trailing number instead (next collision on
+    // "..._1.jpg" becomes "..._2.jpg", not "..._1_2.jpg"); only falls back to appending a fresh
+    // "_2" when the name has no trailing number to continue (an unusual/manually-named file).
+    private static readonly Regex TrailingSequenceNumber = new(@"_(\d+)$", RegexOptions.Compiled);
+
+    private static string NextAvailableDisambiguatedFileName(string folder, string fileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var ext = Path.GetExtension(fileName);
+
+        var match = TrailingSequenceNumber.Match(stem);
+        var baseStem = match.Success ? stem[..match.Index] : stem;
+        var n = match.Success && int.TryParse(match.Groups[1].Value, out var existing) ? existing + 1 : 2;
+
+        string candidate;
+        while (File.Exists(Path.Combine(folder, candidate = $"{baseStem}_{n}{ext}")))
+        {
+            n++;
+        }
+
+        return candidate;
+    }
+
+    // Per-split-Entry-Number-value preparation (finalized requirements, 2026-12-07: "Simplify
+    // Manual Validation completion / failure handling") - see IMigrationService's own XML comment
+    // for the full contract. `builtRecord` arrives fully populated but untracked. Persistence is
+    // now unconditional (no pre-staging gate): the only way this method returns Success = false is
+    // a genuine failure to create the MigrationRecord/Titles/Documents rows themselves (DB save
+    // failure/concurrent-submission conflict) - that is the one case the caller should still retain
+    // the originating Manual Validation request for. Every other failure (missing source image,
+    // unreachable staging share, directory/copy errors, the Migration API call itself) happens
+    // AFTER this method has already persisted and returned success, inside the existing
+    // ProcessMigrationGroupAsync flow (reached via InitiateMigrationAsync below), which already
+    // stages internally, already treats a staging failure exactly like an API failure
+    // (RetryPending + LastFailureReason), and is already recoverable solely via Migration
+    // Monitoring's Reprocess action - by design, never by leaving the request on Manual Validation.
     public async Task<SplitValuePreparationResult> PrepareAndSubmitSplitValueAsync(MigrationRecord builtRecord, CancellationToken cancellationToken = default)
     {
-        // Insertion order stands in for BuildSubmissionGroups' usual OrderBy(d => d.Id) - nothing
-        // has a real Id yet, since none of this has been saved.
-        var documents = builtRecord.Documents.ToList();
-
-        var staging = StageNewRecordDocuments(builtRecord.RdCode, builtRecord.RangeEntryNumber ?? string.Empty, documents);
-        if (!staging.Success)
-        {
-            return new SplitValuePreparationResult(false, null, staging.FailureReason);
-        }
-
-        // Builds each submission group's own staged Document_Json from the now-staged documents -
-        // same helper ProcessMigrationGroupAsync itself uses post-save (client requirement:
-        // "Prepare the migration-specific Document JSON using the newly copied image paths").
-        foreach (var groupKey in documents.Select(d => d.EntryNumbersCsv ?? string.Empty).Distinct())
-        {
-            var groupDocs = documents.Where(d => (d.EntryNumbersCsv ?? string.Empty) == groupKey).ToList();
-            var syncedGroupJson = SyncDocumentJsonFromDocuments(MigrationRecordDocumentJsonHelper.GetGroupDocumentJson(builtRecord.DocumentJson, groupKey), groupDocs);
-            builtRecord.DocumentJson = MigrationRecordDocumentJsonHelper.SetGroupDocumentJson(builtRecord.DocumentJson, groupKey, syncedGroupJson);
-        }
-
         try
         {
             _context.MigrationRecords.Add(builtRecord);
@@ -1116,20 +1132,16 @@ public class MigrationService : IMigrationService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Widened 2026-12-06 (finalized requirements verification: "if all images are
-            // successfully copied but SaveChangesAsync fails, confirm all DB changes and newly
-            // copied files... are rolled back") - this used to only catch DbUpdateException
-            // (UK_MigrationRecordTitles_01 catching a concurrent duplicate submission, e.g. two
-            // overlapping poll ticks or a near-simultaneous Manual Validation click for the same
-            // real-world combination); any OTHER failure during this save (a transient SQL/
-            // connectivity error, etc.) must roll back exactly the same way - the underlying SQL
-            // transaction for this one SaveChangesAsync call already guarantees nothing was
-            // actually written on ANY failure, so only the in-memory graph and the files this
-            // attempt copied need cleaning up here. OperationCanceledException is deliberately
-            // excluded - that means the caller itself is shutting down, not an ordinary
-            // preparation failure to report and continue past.
+            // Catches both DbUpdateException (UK_MigrationRecordTitles_01 catching a concurrent
+            // duplicate submission, e.g. two overlapping poll ticks or a near-simultaneous Manual
+            // Validation click for the same real-world combination) and any other save failure (a
+            // transient SQL/connectivity error, etc.) - the underlying SQL transaction for this one
+            // SaveChangesAsync call already guarantees nothing was actually written on ANY failure,
+            // so only the in-memory graph needs detaching here; no files were ever touched, since
+            // staging no longer happens before this point. OperationCanceledException is
+            // deliberately excluded - that means the caller itself is shutting down, not an
+            // ordinary preparation failure to report and continue past.
             DetachGraph(builtRecord);
-            CleanUpStagedFiles(staging.NewlyCopiedFiles, staging.NewlyCreatedDirectory);
             var reason = ex is DbUpdateException
                 ? "This Entry Number has already been migrated by a concurrent submission."
                 : ex.Message;
@@ -1154,113 +1166,6 @@ public class MigrationService : IMigrationService
         }
 
         return new SplitValuePreparationResult(true, builtRecord.Id, null);
-    }
-
-    private sealed record NewRecordStagingResult(bool Success, List<string> NewlyCopiedFiles, string? NewlyCreatedDirectory, string? FailureReason);
-
-    // Stages (copies) every document of a brand-new, not-yet-persisted MigrationRecord into its
-    // PHILARIS-RD RdCode/rangeValue folder, tracking exactly which directory/files THIS call itself
-    // creates so a failure partway through can be cleaned up without touching anything created by a
-    // different, earlier attempt. Every document here always starts with a null StagedImagePath (the
-    // record was never persisted before), so unlike StageSupportingDocumentImages this never needs
-    // an "already staged, reuse it" branch - every copy is genuinely new.
-    private NewRecordStagingResult StageNewRecordDocuments(string rdCode, string rangeValue, IReadOnlyList<MigrationDocument> documents)
-    {
-        var root = _configuration["MigrationStaging:RootPath"];
-        if (string.IsNullOrWhiteSpace(root))
-        {
-            // Staging not configured - nothing to copy; documents fall back to SourceImagePath
-            // later, same as StageSupportingDocumentImages' own unconfigured behavior.
-            return new NewRecordStagingResult(true, new List<string>(), null, null);
-        }
-
-        foreach (var document in documents)
-        {
-            if (string.IsNullOrWhiteSpace(document.SourceImagePath) || !File.Exists(document.SourceImagePath))
-            {
-                // No files touched yet - safe to fail this split value outright before any copy.
-                return new NewRecordStagingResult(false, new List<string>(), null, $"Source image not found for document '{document.DocumentName}'.");
-            }
-        }
-
-        var folder = Path.Combine(root, rdCode, rangeValue);
-        var directoryExisted = Directory.Exists(folder);
-        var copiedFiles = new List<string>();
-
-        try
-        {
-            Directory.CreateDirectory(folder);
-
-            foreach (var document in documents)
-            {
-                var fileName = !string.IsNullOrWhiteSpace(document.FileName) ? document.FileName : Path.GetFileName(document.SourceImagePath!);
-                var destPath = Path.Combine(folder, fileName);
-
-                if (File.Exists(destPath))
-                {
-                    // A DIFFERENT file already sits at this name (e.g. an earlier, independent
-                    // migration attempt's own document coincidentally has the same original
-                    // filename) - disambiguate rather than overwrite, same convention as
-                    // StageSupportingDocumentImages.
-                    var stem = Path.GetFileNameWithoutExtension(fileName);
-                    var ext = Path.GetExtension(fileName);
-                    var n = 2;
-                    while (File.Exists(destPath = Path.Combine(folder, $"{stem}_{n}{ext}")))
-                    {
-                        n++;
-                    }
-                }
-
-                File.Copy(document.SourceImagePath!, destPath);
-                copiedFiles.Add(destPath);
-                document.StagedImagePath = destPath;
-            }
-
-            return new NewRecordStagingResult(true, copiedFiles, directoryExisted ? null : folder, null);
-        }
-        catch (Exception ex)
-        {
-            CleanUpStagedFiles(copiedFiles, directoryExisted ? null : folder);
-            return new NewRecordStagingResult(false, new List<string>(), null, ex.Message);
-        }
-    }
-
-    // Deletes only the files/directory THIS attempt itself created - never touches anything that
-    // existed before this attempt started (a sibling split value's own staged folder/files, or an
-    // earlier successful attempt's own files in the SAME folder). Logs and continues on any
-    // individual I/O failure rather than throwing - a cleanup failure must never mask the original
-    // preparation failure this is already in the middle of reporting.
-    private void CleanUpStagedFiles(IReadOnlyList<string> copiedFiles, string? newlyCreatedDirectory)
-    {
-        foreach (var file in copiedFiles)
-        {
-            try
-            {
-                if (File.Exists(file))
-                {
-                    File.Delete(file);
-                }
-            }
-            catch (Exception cleanupEx)
-            {
-                _logger.LogWarning(cleanupEx, "Failed to remove staged file {File} while rolling back a failed migration preparation attempt.", file);
-            }
-        }
-
-        if (newlyCreatedDirectory is not null)
-        {
-            try
-            {
-                if (Directory.Exists(newlyCreatedDirectory) && !Directory.EnumerateFileSystemEntries(newlyCreatedDirectory).Any())
-                {
-                    Directory.Delete(newlyCreatedDirectory);
-                }
-            }
-            catch (Exception cleanupEx)
-            {
-                _logger.LogWarning(cleanupEx, "Failed to remove newly created directory {Directory} while rolling back a failed migration preparation attempt.", newlyCreatedDirectory);
-            }
-        }
     }
 
     // Only ever needed right after Add(record) + a failed SaveChangesAsync (DbUpdateException) -
@@ -2191,7 +2096,8 @@ public class MigrationService : IMigrationService
         bool canReadyForMigrationSystem,
         IReadOnlyList<RecordHistory> userActions,
         IReadOnlyList<RecordHistory> manualValidationActions,
-        string alreadyAssociatedTitleValue)
+        string alreadyAssociatedTitleValue,
+        string newAssociationTitleValue)
     {
         var consolidatedStatus = ConsolidatedMigrationStatus(r.ProcessingStatus, r.SdStatus, r.TargetSystemValidation, representativeTitle.MigrationStatus);
 
@@ -2277,7 +2183,7 @@ public class MigrationService : IMigrationService
                 Title = t.Title,
                 TitleSequence = t.TitleSequence,
                 MigrationType = r.MigrationType?.ToString(),
-                MigrationStatus = TitleLevelMigrationStatus(r.ProcessingStatus, t.MigrationStatus, t.TitleTargetSystemValidation, alreadyAssociatedTitleValue) ?? string.Empty,
+                MigrationStatus = TitleLevelMigrationStatus(t.TitleTargetSystemValidation, alreadyAssociatedTitleValue, newAssociationTitleValue) ?? string.Empty,
                 // Associated Title-level value ("Already Associated"/"Associated") - distinct from
                 // r.TargetSystemValidation, which is this same record's Entry Record-level value
                 // ("Existing"/"Not Existing").
@@ -2371,41 +2277,14 @@ public class MigrationService : IMigrationService
             ? "Existing"
             : _configuration["TargetSystemValidation:EntryNewValue"] ?? "Not Existing";
 
-    // Associated Title-level Target System Validation (spec section 2) - DCT's own migration-
-    // history fallback, used ONLY when ProcessMigrationGroupAsync's "nothing left eligible to
-    // resubmit" branch finalizes a group without making a fresh API call (so there's no response to
-    // read a per-title status from). Every branch that DOES make a live call instead reads the
-    // outcome straight from the response - see MapTitleTargetSystemValidation below.
-    private async Task<string> ComputeTitleTargetSystemValidationAsync(MigrationRecord record, MigrationRecordTitle title, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(title.TitleSequence))
-        {
-            // No reliable identity to match "this same Title" against another row - can't tell
-            // whether it was previously associated, so treat as a first-time association rather
-            // than risk a false "Already Associated" match.
-            return _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
-        }
-
-        var previouslyMigrated = await _context.MigrationRecordTitles.AsNoTracking()
-            .AnyAsync(t => t.Id != title.Id
-                && t.MigrationRecord.RdCode == record.RdCode
-                && t.TitleSequence == title.TitleSequence
-                && t.MigrationRecord.ProcessingStatus == MigrationProcessingStatus.Completed,
-                cancellationToken);
-
-        return previouslyMigrated
-            ? _configuration["TargetSystemValidation:ExistingTitleValue"] ?? "Already Associated"
-            : _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
-    }
-
     // Associated Title-level Target System Validation, read directly from this same call's own
     // response (client-confirmed 2026-12-04 - see SdAutoConversionResponseDto.TitleStatus).
     // Matched by TitleSeq rather than assumed to be response.TitleStatus[0], since a grouped-by-
-    // RangeEntryNumber call carries more than one entry here. Falls back to the same default a
-    // brand-new title gets (TargetSystemValidation:TitleNewValue) if this record's own TitleSeq is
-    // unexpectedly missing from the list - logged, since every submitted TitleSeq should have its
-    // own entry in a well-formed response.
-    private string MapTitleTargetSystemValidation(SdAutoConversionResponseDto response, decimal titleSeq)
+    // RangeEntryNumber call carries more than one entry here. Returns null (client bug report,
+    // 2026-12-07: "do not assume successful association") when this record's own TitleSeq entry
+    // exists but carries no usable Status - the caller must then preserve the title's previously
+    // confirmed value rather than default to a first-time association guess.
+    private string? MapTitleTargetSystemValidation(SdAutoConversionResponseDto response, decimal titleSeq)
     {
         var match = response.TitleStatus.FirstOrDefault(t => t.TitleSeq == titleSeq);
         if (!string.IsNullOrWhiteSpace(match?.Status))
@@ -2414,9 +2293,9 @@ public class MigrationService : IMigrationService
         }
 
         _logger.LogWarning(
-            "CreateSDConversion response did not include a TitleStatus entry for TitleSeq {TitleSeq} - defaulting to a first-time association.",
+            "CreateSDConversion response included a TitleStatus entry for TitleSeq {TitleSeq} with no usable Status - preserving its previously confirmed value.",
             titleSeq);
-        return _configuration["TargetSystemValidation:TitleNewValue"] ?? "Associated";
+        return null;
     }
 
     // FileName is saved as whatever the SD Auto Conversion API itself returned for this image -

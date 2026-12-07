@@ -1884,9 +1884,16 @@ public class ManualValidationService : IManualValidationService
         var rdCode = primary.RdCode;
         var entryNumberRange = primary.EntryNumberRange;
 
+        // Confirmed 2026-12-07 (client bug report): a sibling already at ReadyForMigration (or
+        // physically Migrated, via MigratedAt) has already had its own MigrationRecords/Titles/
+        // Documents created and must never be pulled back into an unrelated, still-incomplete
+        // sibling's own grouping/display/submission - its EntryNumbersCsv, titles and DocumentsJson
+        // belong to an already-submitted combination, not this one.
         var group = await _context.ManualValidationRequests
             .Include(r => r.OcrExtractionRecord)
-            .Where(r => r.MigratedAt == null && r.RdCode == rdCode && r.EntryNumberRange == entryNumberRange)
+            .Where(r => r.MigratedAt == null
+                && r.Status != ManualValidationStatus.ReadyForMigration
+                && r.RdCode == rdCode && r.EntryNumberRange == entryNumberRange)
             .OrderBy(r => r.Id)
             .ToListAsync(cancellationToken);
 
