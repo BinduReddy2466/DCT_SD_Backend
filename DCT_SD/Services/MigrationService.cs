@@ -756,6 +756,33 @@ public class MigrationService : IMigrationService
                 return;
             }
 
+            // Client bug report, 2026-12-07: "under no circumstances should images be submitted
+            // directly from SourceImagePath" - the staging loop above already tried to produce a
+            // StagedImagePath for every document (reusing an existing staged copy, or copying fresh
+            // from SourceImagePath); if any document actually being submitted this attempt still has
+            // no usable staged file (staging root not configured, source image missing, or the copy
+            // itself failed), this attempt must not fall back to SourceImagePath - it fails outright,
+            // exactly like an API failure, visible in Migration Monitoring as Failed Migration and
+            // retryable via Reprocess once staging can succeed.
+            var unstagedDocumentNames = documentsToSubmit
+                .Where(d => string.IsNullOrWhiteSpace(d.StagedImagePath) || !File.Exists(d.StagedImagePath))
+                .Select(d => d.DocumentName)
+                .ToList();
+
+            if (unstagedDocumentNames.Count > 0)
+            {
+                record.ProcessingStatus = MigrationProcessingStatus.RetryPending;
+                record.LastFailureReason = Truncate(
+                    string.IsNullOrWhiteSpace(_configuration["MigrationStaging:RootPath"])
+                        ? "Migration staging root path is not configured; supporting documents could not be staged."
+                        : $"Supporting document(s) could not be staged for submission (source image missing or the staging copy failed): {string.Join(", ", unstagedDocumentNames)}.",
+                    500);
+                record.TargetSystemActivationStatus = "Not Activated";
+
+                await _context.SaveChangesAsync(cancellationToken);
+                return;
+            }
+
             var request = new SdAutoConversionRequest
             {
                 RdCode = record.RdCode,
@@ -766,14 +793,15 @@ public class MigrationService : IMigrationService
                 // preserved, display-only original Entry Number CSV and must never reach the
                 // external API.
                 EntryNumber = record.RangeEntryNumber ?? string.Empty,
-                // StagedImagePath (the local PHILARIS-RD staging copy, set just above) in
-                // preference to SourceImagePath - this attempt's own private copy, never the
-                // shared original (client requirement, 2026-12-05).
+                // StagedImagePath only (client bug report, 2026-12-07: "under no circumstances
+                // should the Migration API upload images directly from SourceImagePath") - the
+                // pre-flight check just above already guarantees every document here has a valid,
+                // existing StagedImagePath, so there is no fallback to apply.
                 SupportingDocuments = documentsToSubmit
                     .Select(d => new SdAutoConversionDocumentRequest
                     {
                         DocumentId = d.DocumentName,
-                        ImagePath = d.StagedImagePath ?? d.SourceImagePath!,
+                        ImagePath = d.StagedImagePath!,
                     })
                     .ToList(),
             };
