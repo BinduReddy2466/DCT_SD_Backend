@@ -1948,41 +1948,45 @@ public class ManualValidationService : IManualValidationService
 
     // LEVEL 2 - partitions a Level-1 Entry Number group (RdCode + EntryNumberRange) into individual
     // processing instances, each of which shares exactly one DocumentsJson (spec: "identical
-    // DocumentsJson values are repeated across sibling records" within one instance). Keyed by
-    // OcrExtractionRecordId when present - two rows pointing at the same OcrExtractionRecords row
-    // are unambiguously the same physical fetch/extraction, the most reliable identity available
-    // (never the FolderPath string alone - "do not assume FolderPath alone uniquely identifies a
-    // processing instance if it can be reused"). A row with no OcrExtractionRecordId at all forms
-    // its own singleton instance, keyed by its own Id - two such rows are never assumed to be the
-    // same instance just because both lack a link.
-    // LEVEL 2 - "processing instance" (changed 2026-12-05, per explicit client spec): the unit
-    // guaranteed to carry one identical DocumentsJson copy is identified by distinct EntryNumbersCsv
-    // value, not OcrExtractionRecordId. Previously this grouped by OcrExtractionRecordId, which
-    // silently merged rows that actually carry DIFFERENT DocumentsJson values whenever they shared
-    // one OCR extraction but had different EntryNumbersCsv splits (client bug report, 2026-12-05:
-    // under one RdCode + EntryNumberRange group with, e.g., EntryNumbersCsv "2000" on two siblings
-    // and "2000,2001" on two others, Supporting Documents only showed the first pair's 2 documents,
-    // silently dropping the other pair's 2 - 4 real documents, only 2 displayed). Representative =
-    // lowest Id within each distinct EntryNumbersCsv value. A blank/whitespace EntryNumbersCsv falls
-    // back to a solo-by-Id instance (never assumed identical to another blank one).
+    // DocumentsJson values are repeated across sibling records" within one instance). Keyed by BOTH
+    // the original extraction instance identity (OcrExtractionRecordId) AND EntryNumbersCsv (client
+    // bug report, 2026-12-07) - using EITHER one alone has its own failure mode:
+    //   - OcrExtractionRecordId alone (the pre-2026-12-05 behavior) wrongly merged rows that share
+    //     one OCR extraction but carry DIFFERENT EntryNumbersCsv splits (client bug report,
+    //     2026-12-05: e.g. "2000" on two siblings and "2000,2001" on two others under one
+    //     extraction - Supporting Documents only showed the first pair's 2 documents).
+    //   - EntryNumbersCsv alone (the 2026-12-05 fix) wrongly merges the opposite case: two
+    //     INDEPENDENT, separately active extraction instances (different folders, different
+    //     OcrExtractionRecordId, genuinely different supporting documents) that coincidentally
+    //     produced the identical EntryNumbersCsv text - that collision silently dropped one
+    //     instance's entire document set.
+    // Combining both keys fixes the second bug without reintroducing the first: two rows only ever
+    // consolidate into one instance when they share BOTH the same extraction source AND the same
+    // EntryNumbersCsv value. A row with no OcrExtractionRecordId, or a blank/whitespace
+    // EntryNumbersCsv, falls back to a solo-by-Id instance - never assumed identical to another such
+    // row just because both are unlinked/blank. Representative = lowest Id within each distinct
+    // (OcrExtractionRecordId, EntryNumbersCsv) pair.
     private static List<List<ManualValidationRequest>> PartitionIntoProcessingInstances(List<ManualValidationRequest> group) =>
         group
-            .GroupBy(r => !string.IsNullOrWhiteSpace(r.EntryNumbersCsv) ? $"csv:{r.EntryNumbersCsv.Trim()}" : $"solo:{r.Id}")
+            .GroupBy(r => r.OcrExtractionRecordId.HasValue && !string.IsNullOrWhiteSpace(r.EntryNumbersCsv)
+                ? $"csv:{r.OcrExtractionRecordId.Value}:{r.EntryNumbersCsv.Trim()}"
+                : $"solo:{r.Id}")
             .Select(g => g.OrderBy(r => r.Id).ToList())
             .ToList();
 
     // Builds the consolidated Supporting Documents list for an Entry Number group: one
-    // representative DocumentsJson per distinct EntryNumbersCsv value found in the group (the
-    // lowest-Id sibling carrying that value - every other sibling sharing it is guaranteed to carry
-    // an identical copy, so only the representative's is ever parsed), UNIONED across every
-    // distinct EntryNumbersCsv value present - never just the single opened record's own value.
-    // Different values' document sets are combined, never overwritten or concatenated as raw JSON;
-    // identical documents repeated across sibling rows sharing ONE EntryNumbersCsv value are still
-    // only ever read once. Sorted ascending by Document Type, then Image File Name, matching the
-    // single-instance ordering this always used before consolidation existed. Each returned item
-    // carries which record actually owns it (OwnerRecordId - always that value's representative),
-    // so a correction later resolves back to the correct instance without ever crossing into
-    // another EntryNumbersCsv value's own, distinct document set.
+    // representative DocumentsJson per distinct processing instance found in the group (see
+    // PartitionIntoProcessingInstances - the lowest-Id sibling of each (OcrExtractionRecordId,
+    // EntryNumbersCsv) pair; every other sibling in that same instance is guaranteed to carry an
+    // identical copy, so only the representative's is ever parsed), UNIONED across every distinct
+    // instance present - never just the single opened record's own value. Different instances'
+    // document sets are combined, never overwritten or concatenated as raw JSON; identical documents
+    // repeated across sibling rows within ONE instance are still only ever read once. Sorted
+    // ascending by Document Type, then Image File Name, matching the single-instance ordering this
+    // always used before consolidation existed. Each returned item carries which record actually
+    // owns it (OwnerRecordId - always that instance's representative), so a correction later
+    // resolves back to the correct instance without ever crossing into another instance's own,
+    // distinct document set.
     private static List<(DocumentJsonItem Item, int OwnerRecordId)> BuildCombinedDocuments(List<ManualValidationRequest> group)
     {
         var combined = new List<(DocumentJsonItem Item, int OwnerRecordId)>();
