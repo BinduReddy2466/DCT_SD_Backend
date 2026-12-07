@@ -263,7 +263,11 @@ public class MigrationService : IMigrationService
     // explicit title-level failure signal, same existing label used elsewhere); no value at all
     // (this title has never had a confirmed status, or its previous one was correctly preserved by
     // ProcessMigrationGroupAsync's own preservation rules) -> null (rendered as "—") - never assumed
-    // to be a successful association.
+    // to be a successful association. Compared case-insensitively (client bug report, 2026-12-07:
+    // the real SD Auto Conversion API returns "ASSOCIATED", not the configured literal's own
+    // "Associated" casing - an ordinal match against TargetSystemValidation:TitleNewValue/
+    // ExistingTitleValue silently fell through to "Failed Migration" for every genuinely successful
+    // title).
     private static string? TitleLevelMigrationStatus(string? titleTargetSystemValidation, string alreadyAssociatedValue, string newAssociationValue)
     {
         if (string.IsNullOrWhiteSpace(titleTargetSystemValidation))
@@ -271,12 +275,12 @@ public class MigrationService : IMigrationService
             return null;
         }
 
-        if (titleTargetSystemValidation == alreadyAssociatedValue)
+        if (string.Equals(titleTargetSystemValidation, alreadyAssociatedValue, StringComparison.OrdinalIgnoreCase))
         {
             return "N/A";
         }
 
-        if (titleTargetSystemValidation == newAssociationValue)
+        if (string.Equals(titleTargetSystemValidation, newAssociationValue, StringComparison.OrdinalIgnoreCase))
         {
             return "Migrated";
         }
