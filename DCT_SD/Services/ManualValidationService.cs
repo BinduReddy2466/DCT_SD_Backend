@@ -1447,7 +1447,9 @@ public class ManualValidationService : IManualValidationService
         bool excludeOthersFromSubmission)
     {
         var parentsByRangeValue = new Dictionary<string, MigrationRecord>();
-        var createdGroups = new HashSet<(string RangeValue, string EntryNumbersCsv)>();
+        // InstanceKey (client bug report, 2026-12-07) - see GetOrCreateMigrationRecordWithTitle's
+        // own comment for why EntryNumbersCsv alone is no longer a sufficient identity here.
+        var createdGroups = new HashSet<(string RangeValue, string InstanceKey, string EntryNumbersCsv)>();
 
         // Confirmed 2026-12-06 (client bug report): RdFetchApiClient.MergeEntryAsync writes an
         // identical, already-combined DocumentsJson onto every sibling row in a merge while
@@ -1506,22 +1508,38 @@ public class ManualValidationService : IManualValidationService
     // Finds (within this one call's own in-memory dictionary) or
     // creates the one MigrationRecord parent row for `rangeValue`, then adds one
     // MigrationRecordTitle for `title`, tagged with `title`'s own EntryNumbersCsv submission-group
-    // value. A brand-new (rangeValue, EntryNumbersCsv) group also gets its own document set created
-    // once here (never per Title - every Title sharing this same group shares these SAME
-    // MigrationDocuments rows, no duplication), seeded with `title.DocumentsJson` copied VERBATIM
-    // into the parent's own DocumentJson, under this group's own key (preserves isDuplicate-flagged
-    // entries, which never get their own MigrationDocuments row - see ParseDocumentItems/
-    // DocumentJsonItem) so DocumentJson stays a real source document, never something rebuilt
-    // purely from MigrationDocuments rows. Simplified 2026-12-06 (MigrationRecordInstances removal):
-    // `createdGroups` tracks the same dedup key the old instancesByKey dictionary used, now just a
-    // "has this group's documents already been created in this call" guard. Redesigned again
-    // 2026-12-06 (finalized requirements: "Independent and Sequential Processing") - deliberately
-    // does NOT add `parent` to the DbContext itself anymore: the caller (BuildMigrationRecordForRangeValue)
-    // only builds the in-memory graph; MigrationService.PrepareAndSubmitSplitValueAsync adds and
-    // saves it, but only after this split value's own image staging has already succeeded.
+    // value. A brand-new (rangeValue, InstanceKey, EntryNumbersCsv) combination also gets its own
+    // document set created once here (never per Title - every Title sharing this same group shares
+    // these SAME MigrationDocuments rows, no duplication), seeded with `title.DocumentsJson` merged
+    // into the parent's own DocumentJson under this group's own EntryNumbersCsv key (preserves
+    // isDuplicate-flagged entries, which never get their own MigrationDocuments row - see
+    // ParseDocumentItems/DocumentJsonItem) so DocumentJson stays a real source document, never
+    // something rebuilt purely from MigrationDocuments rows.
+    //
+    // InstanceKey (client bug report, 2026-12-07: "After merging 2 records I have total of 4
+    // images but in migration details I only have 2 images") - the dedup key used to be just
+    // (rangeValue, EntryNumbersCsv): two Titles originating from DIFFERENT, independently active
+    // OCR extraction instances that coincidentally share the same EntryNumbersCsv text (not a
+    // merge - a genuine text coincidence) were wrongly treated as "already created," so the second
+    // Title's own DocumentsJson was never parsed and its documents never got their own
+    // MigrationDocuments rows at all - permanently lost, not just a display gap. InstanceKey
+    // (OcrExtractionRecordId when present, else this Title's own RequestNumber - never assumed
+    // identical to another title just because both lack a link) distinguishes that case while
+    // still correctly consolidating Titles that genuinely share one extraction instance AND one
+    // EntryNumbersCsv value (same behavior as before for that case - still only one document-
+    // creation pass, same existing addedDocumentIdentityKeys/duplicateFlaggedIdentityKeys dedup
+    // still applies per physical document within each pass, so a genuine merge-duplication artifact
+    // - see BuildMigrationRecordForRangeValue's own comment - still never creates duplicate rows).
+    // Simplified 2026-12-06 (MigrationRecordInstances removal): `createdGroups` tracks the same
+    // dedup key the old instancesByKey dictionary used, now just a "has this instance's documents
+    // already been created in this call" guard. Redesigned again 2026-12-06 (finalized
+    // requirements: "Independent and Sequential Processing") - deliberately does NOT add `parent`
+    // to the DbContext itself anymore: the caller (BuildMigrationRecordForRangeValue) only builds
+    // the in-memory graph; MigrationService.PrepareAndSubmitSplitValueAsync adds and saves it, but
+    // only after this split value's own image staging has already succeeded.
     private void GetOrCreateMigrationRecordWithTitle(
         Dictionary<string, MigrationRecord> parentsByRangeValue,
-        HashSet<(string RangeValue, string EntryNumbersCsv)> createdGroups,
+        HashSet<(string RangeValue, string InstanceKey, string EntryNumbersCsv)> createdGroups,
         HashSet<string> duplicateFlaggedIdentityKeys,
         HashSet<string> addedDocumentIdentityKeys,
         string rdCode,
@@ -1561,13 +1579,23 @@ public class ManualValidationService : IManualValidationService
         // value, never sent to the external API (RangeEntryNumber is, on the parent, above). "" is
         // the sentinel group key for a null value, matching MigrationService's own convention.
         var groupKey = title.EntryNumbersCsv ?? string.Empty;
-        var groupIdentity = (rangeValue, groupKey);
+        // See this method's own comment for why InstanceKey is needed alongside groupKey here.
+        var instanceKey = title.OcrExtractionRecordId.HasValue
+            ? $"ocr:{title.OcrExtractionRecordId.Value}"
+            : $"req:{title.RequestNumber}";
+        var groupIdentity = (rangeValue, instanceKey, groupKey);
         if (createdGroups.Add(groupIdentity))
         {
-            // Verbatim copy, seeded under this group's own key - preserves the original JSON
-            // structure exactly as Manual Validation/OCR produced it. ProcessingStatus starts null
-            // ("not yet initiated") on the parent.
-            parent.DocumentJson = MigrationRecordDocumentJsonHelper.SetGroupDocumentJson(parent.DocumentJson, groupKey, title.DocumentsJson);
+            // Merged into (never overwrites) whatever is already stored under this same
+            // EntryNumbersCsv key - a DIFFERENT instance sharing that same EntryNumbersCsv text may
+            // already have seeded its own DocumentsJson here first (client bug report, 2026-12-07);
+            // both instances' original source documents must survive in this audit copy, not just
+            // whichever ran last. ProcessingStatus starts null ("not yet initiated") on the parent.
+            var existingGroupJson = MigrationRecordDocumentJsonHelper.GetGroupDocumentJson(parent.DocumentJson, groupKey);
+            var seedGroupJson = string.IsNullOrWhiteSpace(existingGroupJson)
+                ? title.DocumentsJson
+                : JsonSerializer.Serialize(ParseDocumentItems(existingGroupJson).Concat(ParseDocumentItems(title.DocumentsJson)).ToList(), JsonOptions);
+            parent.DocumentJson = MigrationRecordDocumentJsonHelper.SetGroupDocumentJson(parent.DocumentJson, groupKey, seedGroupJson);
 
             // One MigrationDocuments row per supporting document, created immediately - not
             // deferred until the SD Auto Conversion API responds (client requirement, 2026-11-12:
