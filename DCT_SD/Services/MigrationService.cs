@@ -1252,18 +1252,60 @@ public class MigrationService : IMigrationService
             return documentJson; // unexpected shape - leave untouched, defensive
         }
 
-        var nonDuplicateItems = array
-            .Where(n => n is JsonObject o && !(o.TryGetPropertyValue("isDuplicate", out var d) && d?.GetValue<int?>() == 1))
-            .ToList();
-
-        for (var i = 0; i < nonDuplicateItems.Count && i < orderedDocuments.Count; i++)
+        // Matched by DocumentName (the same documentId/documentTypeCode value a MigrationDocument's
+        // own DocumentName was derived from at creation time - see
+        // GetOrCreateMigrationRecordWithTitle), never by array position (client bug report,
+        // 2026-12-07: a merged group's own "documents" block can now hold TWO extraction instances'
+        // raw items side by side - see BuildMigrationRecordForRangeValue's own comment - while only
+        // ONE MigrationDocument row exists per genuinely-distinct physical document; a positional
+        // match drifts out of alignment the moment any item earlier in the array was excluded from
+        // row creation, silently writing one document's latest status onto a completely different
+        // item). Ties (more than one item sharing the same DocumentName) fall back to array order,
+        // the same risk the old positional match always carried for that case. isDuplicate-flagged
+        // entries are excluded from matching - they never get their own MigrationDocuments row (see
+        // GetOrCreateMigrationRecordWithTitle), so there is nothing to sync them against; they stay
+        // exactly as already stored.
+        var candidatesByName = new Dictionary<string, Queue<JsonObject>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in array)
         {
-            if (nonDuplicateItems[i] is not JsonObject item)
+            if (node is not JsonObject candidate)
             {
                 continue;
             }
 
-            var document = orderedDocuments[i];
+            if (candidate.TryGetPropertyValue("isDuplicate", out var dup) && dup?.GetValue<int?>() == 1)
+            {
+                continue;
+            }
+
+            var name = candidate.TryGetPropertyValue("documentId", out var docId) ? docId?.GetValue<string?>() : null;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                name = candidate.TryGetPropertyValue("documentTypeCode", out var typeCode) ? typeCode?.GetValue<string?>() : null;
+            }
+
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            if (!candidatesByName.TryGetValue(name, out var queue))
+            {
+                queue = new Queue<JsonObject>();
+                candidatesByName[name] = queue;
+            }
+
+            queue.Enqueue(candidate);
+        }
+
+        foreach (var document in orderedDocuments)
+        {
+            if (string.IsNullOrWhiteSpace(document.DocumentName) || !candidatesByName.TryGetValue(document.DocumentName, out var queue) || queue.Count == 0)
+            {
+                continue;
+            }
+
+            var item = queue.Dequeue();
             item["documentId"] = document.DocumentName;
             item["documentTypeCode"] = document.DocumentName;
             item["renamedFileName"] = document.FileName;
