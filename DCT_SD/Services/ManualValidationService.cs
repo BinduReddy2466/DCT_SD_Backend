@@ -471,100 +471,6 @@ public class ManualValidationService : IManualValidationService
             throw;
         }
 
-        // Additional to the existing Save flow above - never replaces or changes it. Runs only
-        // after SaveChangesAsync has fully committed (and only reached at all if the try block
-        // above succeeded - an exception there propagates out of SaveAsync before this point, so
-        // the existing rollback-and-rethrow behavior on a failed Save is unaffected). This has to
-        // run AFTER the existing Save, not before: the external service writes document_json for
-        // this record directly, and calling it any earlier meant our own SaveChangesAsync above -
-        // still holding this entity exactly as loaded at the top, before the external write -
-        // would flush that original DocumentsJson back over whatever the external service had
-        // just written, silently reverting it. A failure here is logged by RdFetchApiClient
-        // itself and swallowed - it must never fail a Save that has already succeeded.
-        //
-        // Matching key fixed to RdCode + EntryNumberRange (2026-11-03) - this used to compare/
-        // query on EntryNumbersCsv, which was correct back when EntryNumbersCsv WAS the grouping
-        // key, but became stale once the grouping key changed to EntryNumberRange without this
-        // block being updated to match (the regression). NOTE (2026-11-16 through 2026-11-30): this
-        // block is about the EXTERNAL RD Fetch service's own "merge entry" concept, a different,
-        // narrower concern from this app's own Entry Number consolidation grouping
-        // (GetEntryNumberGroupAsync) - both now happen to be keyed on the same field
-        // (RdCode + EntryNumberRange, since 2026-11-30), but they remain two independent concerns
-        // that are re-derived separately, not the same query reused.
-        // EntryNumberRange is now written by this Save itself (the mutation loop above, from the
-        // "Entry Number" field), so this check always runs against the record's just-saved value,
-        // not a stale pre-edit snapshot. A blank/whitespace EntryNumberRange means this record has
-        // nothing to merge, so the whole block is skipped for it. Otherwise, any active row outside
-        // this record's own Entry Number group that already shares the same (RdCode,
-        // EntryNumberRange) is a genuine merge candidate - this is always re-checked fresh here,
-        // never inferred from "did a specific field change".
-        if (!string.IsNullOrWhiteSpace(record.EntryNumberRange))
-        {
-            // The external service's own match query excludes any row that is currently locked
-            // (LockedByUserId not null) - both this record (locked by the current user for the
-            // whole edit session, set by OpenForEditAsync, never cleared by Save) and the
-            // pre-existing row it needs to merge into, if that one happens to be locked too (e.g.
-            // left open in another tab). Left as-is, either lock makes the external service unable
-            // to find/merge into the match, so every lock on a plausible match (this record, plus
-            // any other active row sharing the new RdCode + EntryNumberRange) is released here,
-            // the call is made, then all of them are restored afterward - everyone's "being
-            // reviewed" state must be exactly what it was once this finishes, same as before this
-            // call. groupIds (not just record.Id) is excluded, since every sibling in this
-            // record's own group trivially shares the same EntryNumberRange already and is never
-            // itself a merge candidate.
-            var lockedByUserId = record.LockedByUserId;
-            var lockedByUsername = record.LockedByUsername;
-            var lockedAt = record.LockedAt;
-
-            var candidateTargets = await _context.ManualValidationRequests
-                .Where(r => !groupIds.Contains(r.Id)
-                    && r.MigratedAt == null
-                    && r.RdCode == newRdCode
-                    && r.EntryNumberRange == record.EntryNumberRange
-                    && r.LockedByUserId != null)
-                .ToListAsync(cancellationToken);
-            var candidateLockState = candidateTargets
-                .Select(r => (r.Id, r.LockedByUserId, r.LockedByUsername, r.LockedAt))
-                .ToList();
-
-            record.LockedByUserId = null;
-            record.LockedByUsername = null;
-            record.LockedAt = null;
-            foreach (var candidate in candidateTargets)
-            {
-                candidate.LockedByUserId = null;
-                candidate.LockedByUsername = null;
-                candidate.LockedAt = null;
-            }
-
-            await _context.SaveChangesAsync(cancellationToken);
-
-            try
-            {
-                await _rdFetchApiClient.MergeEntryAsync(newRdCode ?? string.Empty, record.EntryNumberRange ?? string.Empty, record.RequestNumber, cancellationToken);
-            }
-            catch (BusinessValidationException)
-            {
-                // Logged already inside RdFetchApiClient - swallowed here so this additional,
-                // best-effort call never fails an otherwise-successful Save.
-            }
-            finally
-            {
-                foreach (var (candidateId, userId, username, at) in candidateLockState)
-                {
-                    var candidate = candidateTargets.First(r => r.Id == candidateId);
-                    candidate.LockedByUserId = userId;
-                    candidate.LockedByUsername = username;
-                    candidate.LockedAt = at;
-                }
-
-                record.LockedByUserId = lockedByUserId;
-                record.LockedByUsername = lockedByUsername;
-                record.LockedAt = lockedAt;
-                await _context.SaveChangesAsync(cancellationToken);
-            }
-        }
-
         return MapToDetail(record, group);
     }
 
@@ -650,6 +556,21 @@ public class ManualValidationService : IManualValidationService
 
         foreach (var (target, ownerRecordId, change) in targets)
         {
+            // Save always resubmits every document's CURRENT Document Type selection, not just the
+            // ones the user actually changed (the page has no way to tell "touched" apart from
+            // "still showing its existing value") - so without this check, saving a page that
+            // merely has an Others-eligible document on it (DocumentTypeCode permanently marked
+            // "OTHERS" - see ApplyDocumentTypeChange) would re-run the full correction below every
+            // time, bumping NextDocumentSequenceNumber and renaming the physical file even though
+            // nothing was actually chosen differently. Skip entirely when the submitted Code/Name
+            // already match this document's current classification - no rename, no sequence bump,
+            // no RecordHistory line, no propagation to sibling rows, because nothing changed.
+            if (string.Equals(target.DocumentId, change.Code.Trim(), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(target.DocumentName, change.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             // A correction never crosses a processing-instance boundary: it only ever propagates
             // to the SAME instance's own sibling rows (every one of which is guaranteed to carry
             // an identical copy of this exact document - spec: "identical DocumentsJson values are
