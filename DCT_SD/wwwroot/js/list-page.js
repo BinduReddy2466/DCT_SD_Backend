@@ -27,6 +27,37 @@
     initTooltips(container);
   }
 
+  // STEP 13 (2026-12-10 Dashboard review) - generic, opt-in URL correction. A page's own results
+  // partial may render a [data-list-page-state] marker carrying the ACTUAL PageNumber/PageSize a
+  // response was rendered with (after any server-side clamping/validation) - reliable metadata,
+  // never parsed off the visible "Page X of Y" text. If present, and it differs from what the
+  // committed URL currently says, silently correct just those two query params via
+  // history.replaceState: never pushState (no extra back/forward entry), never touches any other
+  // query param (so RD Code and its leading zeros, or anything else, pass through untouched),
+  // never touches the DOM (so an uncommitted search input is unaffected), and never triggers
+  // another fetch/reload/popstate (replaceState does none of those). A container with no marker is
+  // a silent no-op, so every page that does not render one (every module except Dashboard today)
+  // is completely unaffected.
+  function syncPageStateToUrl(container) {
+    if (!window.history || !window.history.replaceState) return;
+    var marker = container.querySelector('[data-list-page-state]');
+    if (!marker) return;
+
+    var actualPageNumber = marker.getAttribute('data-page-number');
+    var actualPageSize = marker.getAttribute('data-page-size');
+    if (!actualPageNumber || !actualPageSize) return;
+
+    var params = new URLSearchParams(window.location.search);
+    var committedPageNumber = params.get('pageNumber') || '1';
+    var committedPageSize = params.get('pageSize') || '25';
+    if (committedPageNumber === actualPageNumber && committedPageSize === actualPageSize) return;
+
+    params.set('pageNumber', actualPageNumber);
+    params.set('pageSize', actualPageSize);
+    var query = params.toString();
+    window.history.replaceState(window.history.state, '', window.location.pathname + (query ? '?' + query : ''));
+  }
+
   // Shared "From Date"/"To Date" range validation: every date-range filter in the app (Fetch
   // History, Root Source Path History, Empty Folders, Migrations, Users, Manual Validation,
   // Failed Extraction, Reports) names its fields exactly DateFrom/DateTo and submits through this
@@ -77,6 +108,54 @@
     // a bookmarked/shared link loads the raw unstyled fragment as if it were the whole page.
     const pageUrl = form.getAttribute('data-list-page-page-url');
 
+    // STEP 13 (2026-12-09 Dashboard review) - opt-in (data-list-page-sequence) request-ordering
+    // guard, scoped to this one form/container pair. Every other list page leaves this attribute
+    // unset and goes through the plain, unchanged fetchAndSwap below exactly as before - this only
+    // changes behaviour where a page explicitly asks for it (currently Dashboard only, see
+    // Index.cshtml). When enabled, only the MOST RECENTLY dispatched request from this form may
+    // ever apply its response or clear aria-busy - an older one that resolves after a newer one
+    // has already applied is discarded instead of overwriting it, and can never clear busy state
+    // that actually belongs to the newer, still-in-flight request. This composes with Step 12's own
+    // automatic-refresh guard in dashboard.js without any extra coordination: that guard already
+    // treats aria-busy as "some user-driven request is still authoritative", which remains true for
+    // exactly as long as the latest one hasn't resolved yet.
+    const sequencingEnabled = form.hasAttribute('data-list-page-sequence');
+    let latestRequestToken = 0;
+
+    async function fetchAndSwapSequenced(url) {
+      const myToken = ++latestRequestToken;
+      container.setAttribute('aria-busy', 'true');
+      try {
+        const response = await fetch(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+        if (myToken !== latestRequestToken) return; // superseded by a newer request - discard
+        if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(response)) return;
+        if (!response.ok) {
+          const serverMessage = response.status === 400 ? (await response.text()).trim() : '';
+          if (window.showToast) window.showToast(serverMessage || 'Could not load results. Please try again.', 'error');
+          return;
+        }
+        const html = await response.text();
+        if (myToken !== latestRequestToken) return; // superseded while the body was still loading
+        swapResults(container, html);
+        syncPageStateToUrl(container);
+      } catch (e) {
+        if (myToken !== latestRequestToken) return;
+        if (window.showToast) window.showToast('Could not load results. Please check your connection and try again.', 'error');
+      } finally {
+        // Only the latest request may release busy state - an older one finishing last must not
+        // clear it out from under a newer request that is still in flight.
+        if (myToken === latestRequestToken) container.removeAttribute('aria-busy');
+      }
+    }
+
+    function dispatch(url) {
+      if (sequencingEnabled) {
+        fetchAndSwapSequenced(url);
+      } else {
+        fetchAndSwap(url, container);
+      }
+    }
+
     function pushUrlState(fetchUrl, query) {
       if (!window.history || !window.history.pushState) return;
       const target = pageUrl ? (pageUrl + '?' + query) : fetchUrl;
@@ -102,7 +181,7 @@
     function doSearch() {
       const query = new URLSearchParams(new FormData(form)).toString();
       const url = form.getAttribute('action') + '?' + query;
-      fetchAndSwap(url, container);
+      dispatch(url);
       pushUrlState(url, query);
     }
 
@@ -141,7 +220,7 @@
       if (!link || link.classList.contains('disabled')) return;
       e.preventDefault();
       const href = link.getAttribute('href');
-      fetchAndSwap(href, container);
+      dispatch(href);
       const queryIndex = href.indexOf('?');
       pushUrlState(href, queryIndex >= 0 ? href.slice(queryIndex + 1) : '');
     });
@@ -154,7 +233,7 @@
       query.pageNumber = 1;
       const queryString = new URLSearchParams(query).toString();
       const url = select.getAttribute('data-action') + '?' + queryString;
-      fetchAndSwap(url, container);
+      dispatch(url);
       pushUrlState(url, queryString);
     });
   }
@@ -165,4 +244,10 @@
     // above handles every subsequent search/pagination/page-size change.
     initTooltips(document);
   });
+
+  // STEP 13 (2026-12-10 Dashboard review) - exposes syncPageStateToUrl so a page's own script
+  // (dashboard.js) can reuse the exact same URL-correction logic for responses that don't go
+  // through fetchAndSwapSequenced above - specifically the initial full page load and automatic
+  // refresh ticks, neither of which is a list-page.js-driven request.
+  window.DctListPage = { syncPageStateToUrl: syncPageStateToUrl };
 })();

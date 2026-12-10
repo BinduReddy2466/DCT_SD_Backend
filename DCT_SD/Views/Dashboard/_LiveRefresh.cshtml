@@ -1,0 +1,15 @@
+@model DCT_SD.Models.Dtos.Dashboard.DashboardStatsDto
+@* STEP 12 (2026-12-09 Dashboard review) - Dashboard-specific automatic-refresh response ONLY.
+   Deliberately separate from _Results.cshtml, which list-page.js's filtering/search/clear/
+   pagination/page-size actions still render bare (no cards/charts) via DashboardController.Results
+   - that existing endpoint contract is left untouched. This partial is rendered ONLY by
+   DashboardController.LiveRefresh (dashboard.js's own periodic poll), from the SAME single
+   GetStatsAsync call, and contains both container ids (#dashboard-summary, #dashboard-results)
+   dashboard.js looks for in the response so it can replace each live container's own innerHTML
+   independently without ever re-rendering the RD filter form between them. *@
+<div id="dashboard-summary">
+    @await Html.PartialAsync("_StatsSummary", Model.AllRows)
+</div>
+<div id="dashboard-results">
+    @await Html.PartialAsync("_Results", Model.Table)
+</div>

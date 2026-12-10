@@ -6,6 +6,24 @@
   'use strict';
 
   var LIVE_REFRESH_INTERVAL_MS = 20000;
+  // STEP 12 (2026-12-09 Dashboard review) - shorter than the interval above, so a hung/stalled
+  // refresh request can never permanently block every later tick (see refreshInFlight below).
+  var LIVE_REFRESH_TIMEOUT_MS = 15000;
+
+  // STEP 13 (2026-12-09 Dashboard review) - list-page.js's pushState-based URL updates (Search/
+  // Clear/pagination/page-size) never register a popstate listener anywhere in the app, so Browser
+  // Back/Forward only moved the address bar: the RD Code combobox/hidden select, the committed
+  // filter, and the displayed table/cards were left showing whatever was on screen before the
+  // navigation. A full reload on Back/Forward is the simplest correct fix - it re-runs Index's own
+  // server-rendered initial state (combobox selected option, paginated table, cards) exactly as a
+  // fresh navigation would, for every piece at once. This can never loop or fire on the page's own
+  // Search/Clear/pagination/page-size actions - window.history.pushState (used by all of them,
+  // via list-page.js) does not itself raise popstate; only actual Back/Forward/history traversal
+  // does. Normal automatic refresh (liveRefresh below) is untouched and keeps using its existing
+  // AJAX mechanism - this handler only ever runs for explicit Back/Forward navigation.
+  window.addEventListener('popstate', function () {
+    window.location.reload();
+  });
 
   document.addEventListener('DOMContentLoaded', function () {
     var select = document.getElementById('dashboardRdCodeSelect');
@@ -19,9 +37,53 @@
     }
 
     var card = document.getElementById('dashboardStatsCard');
+    var summaryContainer = document.getElementById('dashboard-summary');
     var resultsContainer = document.getElementById('dashboard-results');
-    var resultsUrl = card ? card.getAttribute('data-dashboard-results-url') : null;
-    if (!card || !resultsContainer || !resultsUrl) return;
+    var liveRefreshUrl = card ? card.getAttribute('data-dashboard-live-refresh-url') : null;
+    if (!card || !summaryContainer || !resultsContainer || !liveRefreshUrl) return;
+
+    // STEP 13 (2026-12-10 Dashboard review) - the initial server-rendered page load is itself a
+    // response that may have been clamped/normalized (e.g. a stale bookmark's pageNumber, or an
+    // unsupported pageSize) - reconcile the URL against it once up front, the same way every later
+    // user-driven/automatic response does below.
+    if (window.DctListPage && window.DctListPage.syncPageStateToUrl) {
+      window.DctListPage.syncPageStateToUrl(resultsContainer);
+    }
+
+    // STEP 12 (2026-12-09 Dashboard review) - reliable staleness detection. The query string alone
+    // (window.location.search) is NOT sufficient: it can cycle back to a PREVIOUS value (e.g. RD
+    // 004 -> RD 005 -> RD 004), which would make an old, already-superseded response for the FIRST
+    // RD 004 selection look "current" again by string comparison alone. Instead, track how many
+    // times EITHER live container has actually been replaced (by list-page.js's own user-driven
+    // pagination/filter/page-size actions, OR by a previous liveRefresh tick) since a given
+    // liveRefresh request started - if that count has moved at all by the time the response
+    // arrives, something newer has already landed, so this response is unconditionally stale and
+    // must be discarded, regardless of what the query string currently reads.
+    //
+    // Purely observational (MutationObserver), never calls setAttribute/removeAttribute on
+    // anything list-page.js itself owns (aria-busy) - so this can never interfere with, or
+    // accidentally clear, busy state a concurrent user-driven request owns.
+    var domGeneration = 0;
+    if (window.MutationObserver) {
+      var bumpGeneration = function () { domGeneration++; };
+      new MutationObserver(bumpGeneration).observe(summaryContainer, { childList: true });
+      new MutationObserver(bumpGeneration).observe(resultsContainer, { childList: true });
+    }
+
+    // Our OWN private in-flight flag - deliberately never the shared aria-busy attribute
+    // list-page.js owns (see above) - guards only against two overlapping liveRefresh fetches of
+    // our own stacking if one tick's request is still pending when the next interval fires.
+    var refreshInFlight = false;
+
+    // STEP 12 verification round (2026-12-09) - a response is applied only when BOTH fragments
+    // are present and well-formed (an unexpected/partial response must leave BOTH currently
+    // displayed sections untouched, never apply just one and silently skip the other).
+    function extractFragments(html) {
+      var parsed = new DOMParser().parseFromString(html, 'text/html');
+      var summaryFragment = parsed.getElementById('dashboard-summary');
+      var resultsFragment = parsed.getElementById('dashboard-results');
+      return (summaryFragment && resultsFragment) ? { summaryFragment: summaryFragment, resultsFragment: resultsFragment } : null;
+    }
 
     // Re-fetches the SAME page/filter the user is currently looking at - list-page.js already
     // keeps window.location.search in sync with every pagination click, page-size change, and
@@ -29,15 +91,83 @@
     // is enough to preserve the user's page/filter across every refresh tick, with no separate
     // state to track.
     function liveRefresh() {
-      // A mid-flight click on a pagination link/page-size select already triggers its own fetch
-      // via list-page.js - skip this tick rather than racing it (the next tick will pick up
-      // whatever state that click left behind anyway).
+      // Courtesy skip only - a mid-flight user action (pagination/filter/page-size) already owns
+      // aria-busy via list-page.js's own fetchAndSwap. Never block or delay the user's own
+      // action in response - this only ever skips OUR OWN tick, so a refresh never prevents the
+      // user from searching or paginating; the next tick 20s later will pick up whatever the user
+      // left behind anyway.
       if (resultsContainer.getAttribute('aria-busy') === 'true') return;
+      if (refreshInFlight) return;
 
-      fetch(resultsUrl + window.location.search, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
-        .then(function (r) { return r.ok ? r.text() : null; })
-        .then(function (html) { if (html !== null) resultsContainer.innerHTML = html; })
-        .catch(function () { /* a failed background refresh is silent - the user's last-loaded data just stays on screen */ });
+      refreshInFlight = true;
+      var generationAtStart = domGeneration;
+      // Captured once, used both to build the request URL below and to re-check at apply time -
+      // pushState (list-page.js) runs SYNCHRONOUSLY the instant the user commits a new
+      // selection, well before that selection's own fetch can resolve, so this is a faster signal
+      // than domGeneration for exactly that moment: the user has already moved on, even though no
+      // new response has been applied (no DOM mutation yet) to bump domGeneration.
+      var requestedQuery = window.location.search;
+
+      var controller = window.AbortController ? new AbortController() : null;
+      var timeoutId = controller
+        ? setTimeout(function () { controller.abort(); }, LIVE_REFRESH_TIMEOUT_MS)
+        : null;
+
+      fetch(liveRefreshUrl + requestedQuery, {
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        signal: controller ? controller.signal : undefined,
+        cache: 'no-store',
+      })
+        .then(function (r) {
+          // Same contract as every other AJAX caller in the app (list-page.js, modal-loader.js,
+          // etc.) - a 401/403 redirects the whole browser to the login/access-denied page before
+          // this ever reads the response body, so login-page HTML is never read, parsed, or
+          // inserted into the Dashboard. The app's own auth challenge (Program.cs OnChallenge/
+          // OnForbidden) returns this raw 401/403 - never a redirect - specifically because this
+          // request carries the X-Requested-With header above, so a transparent fetch()-followed
+          // redirect landing on a 200 OK login page can never happen for this call either.
+          if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;
+          return r.ok ? r.text() : null;
+        })
+        .then(function (html) {
+          if (html === null) return;
+
+          // Apply only when ALL of the following still hold, re-checked fresh right before
+          // touching the DOM (JS's single-threaded execution means nothing can change between
+          // this check and the innerHTML assignments right after it):
+          //  1. No other response (ours or a user-driven one) has already replaced either
+          //     container since this request started.
+          //  2. The committed query string is still exactly what this request was made for (the
+          //     user hasn't already moved on to a different RD/page, even if that newer request's
+          //     own response hasn't landed yet).
+          //  3. No user-driven request is currently active (aria-busy) - if one is, its own
+          //     response is necessarily newer/more authoritative and will land shortly; applying
+          //     this older one now would only be immediately overwritten, or left incorrectly on
+          //     screen if that newer request fails.
+          if (domGeneration !== generationAtStart) return;
+          if (window.location.search !== requestedQuery) return;
+          if (resultsContainer.getAttribute('aria-busy') === 'true') return;
+
+          var fragments = extractFragments(html);
+          if (!fragments) return; // invalid/unexpected response - preserve both sections as-is
+          summaryContainer.innerHTML = fragments.summaryFragment.innerHTML;
+          resultsContainer.innerHTML = fragments.resultsFragment.innerHTML;
+
+          // STEP 13 (2026-12-10 Dashboard review) - reconcile the URL against this tick's actual
+          // PageNumber/PageSize too. Reached only past all three staleness checks above, so a
+          // discarded/superseded tick never reaches this line.
+          if (window.DctListPage && window.DctListPage.syncPageStateToUrl) {
+            window.DctListPage.syncPageStateToUrl(resultsContainer);
+          }
+        })
+        .catch(function () {
+          // Network failure, timeout (AbortController above), or an aborted request - silent: the
+          // user's last-loaded data just stays on screen, and the next tick tries again.
+        })
+        .finally(function () {
+          if (timeoutId) clearTimeout(timeoutId);
+          refreshInFlight = false;
+        });
     }
 
     setInterval(liveRefresh, LIVE_REFRESH_INTERVAL_MS);

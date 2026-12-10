@@ -16,6 +16,13 @@
     var altPair = false;
 }
 
+<!-- STEP 13 (2026-12-10 Dashboard review) - exposes the ACTUAL PageNumber/PageSize this response
+     was rendered with (after DashboardService's own clamping/page-size validation), as reliable
+     metadata rather than something read off the visible "Page X of Y" text. Always rendered, even
+     when Model.Items is empty, so list-page.js's/dashboard.js's shared syncPageStateToUrl helper
+     can correct the browser URL safely for every response, including a zero-matching-records one. -->
+<div data-list-page-state hidden data-page-number="@Model.PageNumber" data-page-size="@Model.PageSize"></div>
+
 <div class="table-responsive table-frame">
     <table class="table table-hover align-middle mb-0" id="dashboardStatsTable">
         <thead>
