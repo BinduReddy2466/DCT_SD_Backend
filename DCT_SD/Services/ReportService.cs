@@ -620,4 +620,63 @@ public class ReportService : IReportService
 
     private static string? GetString(IDictionary<string, string?> filters, string key) =>
         filters.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value.Trim() : null;
+
+    public bool TryValidateDateRange(string reportType, IDictionary<string, string?> filters, out string? errorMessage)
+    {
+        var label = DateFieldLabel(reportType);
+
+        // Unlike ParseDate above (used once validation has already passed, to actually build the
+        // search DTO - where treating a malformed value the same as "not supplied" is fine since
+        // that case can no longer reach it), this distinguishes a field that was left empty/absent
+        // (optional, valid) from one that was supplied but fails to parse (e.g. "not-a-date", or
+        // an impossible calendar date like "2026-02-30") - which must be rejected rather than
+        // silently treated as "no filter applied."
+        if (!TryParseDateField(filters, "DateFrom", out var dateFrom))
+        {
+            errorMessage = $"{label} From is not a valid date.";
+            return false;
+        }
+
+        if (!TryParseDateField(filters, "DateTo", out var dateTo))
+        {
+            errorMessage = $"{label} To is not a valid date.";
+            return false;
+        }
+
+        return DateRangeFilter.TryValidate(dateFrom, dateTo, out errorMessage, label);
+    }
+
+    private static bool TryParseDateField(IDictionary<string, string?> filters, string key, out DateTime? value)
+    {
+        if (!filters.TryGetValue(key, out var raw) || string.IsNullOrWhiteSpace(raw))
+        {
+            value = null;
+            return true;
+        }
+
+        if (DateTime.TryParse(raw, out var parsed))
+        {
+            value = parsed;
+            return true;
+        }
+
+        value = null;
+        return false;
+    }
+
+    // Mirrors the "DateFrom"/"DateTo" field Label text each report type's own GetFilterFieldsAsync
+    // above already defines (e.g. "Modified Date From"), minus the trailing " From"/" To", so a
+    // validation message reads using this report type's own field wording without re-querying
+    // GetFilterFieldsAsync itself (which, for some report types, does an extra Registry of Deeds
+    // lookup that would be wasted work just to read a label back out).
+    private static string DateFieldLabel(string reportType) => reportType switch
+    {
+        ReportTypes.RootSourcePathHistory => "Modified Date",
+        ReportTypes.FetchHistory => "Fetch Date",
+        ReportTypes.MigrationMonitoring => "Migration Date",
+        ReportTypes.ManualValidation => "Extraction Date",
+        ReportTypes.EmptyEntryFolders => "Date",
+        ReportTypes.FailedExtraction => "Extraction Date",
+        _ => "Date",
+    };
 }

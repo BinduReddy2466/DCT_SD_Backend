@@ -55,6 +55,11 @@ public class ReportsController : Controller
             .Where(kv => kv.Key is not ("reportType" or "pageNumber" or "pageSize"))
             .ToDictionary(kv => kv.Key, kv => (string?)kv.Value.ToString());
 
+        if (!_reportService.TryValidateDateRange(reportType, filters, out var errorMessage))
+        {
+            return BadRequest(errorMessage);
+        }
+
         var preview = await _reportService.GetPreviewAsync(reportType, filters, pageNumber < 1 ? 1 : pageNumber, pageSize < 1 ? 25 : pageSize, cancellationToken);
         return PartialView("_ResultsTable", preview);
     }
@@ -73,6 +78,13 @@ public class ReportsController : Controller
         var filters = Request.Form
             .Where(kv => kv.Key != "reportType" && kv.Key != "__RequestVerificationToken")
             .ToDictionary(kv => kv.Key, kv => (string?)kv.Value.ToString());
+
+        if (!_reportService.TryValidateDateRange(reportType, filters, out var errorMessage))
+        {
+            TempData["ToastMessage"] = errorMessage;
+            TempData["ToastVariant"] = "error";
+            return RedirectToAction("Index");
+        }
 
         var result = await _reportService.GenerateAsync(reportType, filters, cancellationToken);
 

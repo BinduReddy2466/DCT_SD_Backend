@@ -23,18 +23,11 @@
       new window.bootstrap.Tooltip(startFetchTooltipWrapper);
     }
 
-    // Root Source Path Update History: Date From/To mutually constrain each other so the user
-    // can never pick an invalid (From > To) range in the first place.
+    // Root Source Path Update History: Date From/To mutual constraint, including the future-date
+    // cap, is handled generically for every date-range pair in the app by
+    // wwwroot/js/date-range.js - no page-specific wiring needed here.
     var rootDateFrom = document.getElementById('rootDateFrom');
     var rootDateTo = document.getElementById('rootDateTo');
-    if (rootDateFrom && rootDateTo) {
-      rootDateFrom.addEventListener('change', function () {
-        rootDateTo.min = rootDateFrom.value || '';
-      });
-      rootDateTo.addEventListener('change', function () {
-        rootDateFrom.max = rootDateTo.value || '';
-      });
-    }
 
     // Root Source Path Update History: block Search when no criterion is set, without touching
     // list-page.js (shared by every other list/search screen) or this form's own Clear button

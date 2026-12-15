@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using DCT_SD.Helpers;
 using DCT_SD.Helpers.Exceptions;
 using DCT_SD.Models;
 using DCT_SD.Models.Dtos.RdConfig;
@@ -84,6 +85,11 @@ public class RdConfigController : Controller
     [HttpGet]
     public async Task<IActionResult> FetchHistoryResults([FromQuery] FetchHistorySearchRequestDto request, CancellationToken cancellationToken)
     {
+        if (!TryValidateDateRange(request.DateFrom, request.DateTo, out var errorMessage, "Fetch Date"))
+        {
+            return BadRequest(errorMessage);
+        }
+
         var result = await _rdConfigService.SearchFetchHistoryAsync(request, cancellationToken);
         var hasAppliedFilters = request.DateFrom.HasValue || request.DateTo.HasValue || !string.IsNullOrWhiteSpace(request.ExecutedBy);
         return PartialView("_FetchHistoryResults", new FetchHistoryResultsViewModel { Result = result, HasAppliedFilters = hasAppliedFilters });
@@ -92,10 +98,22 @@ public class RdConfigController : Controller
     [HttpGet]
     public async Task<IActionResult> RootHistoryResults([FromQuery] RootPathHistorySearchRequestDto request, CancellationToken cancellationToken)
     {
+        if (!TryValidateDateRange(request.DateFrom, request.DateTo, out var errorMessage, "Modified Date"))
+        {
+            return BadRequest(errorMessage);
+        }
+
         var result = await _rdConfigService.SearchRootPathHistoryAsync(request, cancellationToken);
         var hasAppliedFilters = request.DateFrom.HasValue || request.DateTo.HasValue || !string.IsNullOrWhiteSpace(request.ModifiedBy);
         return PartialView("_RootHistoryResults", new RootHistoryResultsViewModel { Result = result, HasAppliedFilters = hasAppliedFilters });
     }
+
+    // TryValidateModelState catches a malformed/impossible raw value the model binder silently
+    // turned into null; TryValidate then checks From<=To plus the future-date cap. Shared by both
+    // FetchHistoryResults and RootHistoryResults above, each with its own field label.
+    private bool TryValidateDateRange(DateTime? dateFrom, DateTime? dateTo, out string? errorMessage, string label) =>
+        DateRangeFilter.TryValidateModelState(ModelState, out errorMessage, label)
+        && DateRangeFilter.TryValidate(dateFrom, dateTo, out errorMessage, label);
 
     [HttpPost]
     [ValidateAntiForgeryToken]

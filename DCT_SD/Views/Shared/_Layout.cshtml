@@ -178,7 +178,7 @@
     <!-- Unconditional (not gated on isAuthenticated) - a TempData toast can land here right
          after a redirect to an anonymous page too (e.g. Change/Reset Password -> Login), and
          toast.js's showToast() silently no-ops if this container isn't present. -->
-    <div id="toastContainer" class="toast-container position-fixed bottom-0 end-0 p-3" style="z-index: 1080;"></div>
+    <div id="toastContainer" class="toast-container position-fixed top-0 end-0 p-3" style="z-index: 1080;"></div>
 
     @if (isAuthenticated)
     {

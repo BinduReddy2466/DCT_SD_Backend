@@ -47,6 +47,11 @@ public class UsersController : Controller
         ViewData["Title"] = "User Management";
         ViewData["ActiveMenu"] = MenuKeys.UserManagement;
 
+        if (!TryValidateDateRange(query, out _))
+        {
+            return View(new Models.PagedResult<UserListItemDto> { PageNumber = 1, PageSize = 25 });
+        }
+
         var result = await SearchAsync(query, cancellationToken);
         return View(result);
     }
@@ -54,9 +59,20 @@ public class UsersController : Controller
     [HttpGet]
     public async Task<IActionResult> Results([FromQuery] UserIndexQuery query, CancellationToken cancellationToken)
     {
+        if (!TryValidateDateRange(query, out var errorMessage))
+        {
+            return BadRequest(errorMessage);
+        }
+
         var result = await SearchAsync(query, cancellationToken);
         return PartialView("_Results", result);
     }
+
+    // TryValidateModelState catches a malformed/impossible raw value the model binder silently
+    // turned into null; TryValidate then checks From<=To plus the future-date cap.
+    private bool TryValidateDateRange(UserIndexQuery query, out string? errorMessage) =>
+        DateRangeFilter.TryValidateModelState(ModelState, out errorMessage, "Created")
+        && DateRangeFilter.TryValidate(query.DateFrom, query.DateTo, out errorMessage, "Created");
 
     private async Task<Models.PagedResult<UserListItemDto>> SearchAsync(UserIndexQuery query, CancellationToken cancellationToken)
     {

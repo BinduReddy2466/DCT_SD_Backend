@@ -7,6 +7,13 @@
 //   2. Generate Report validates a Report Type is selected, then mirrors the current filter
 //      form's values into a hidden POST form and submits it - a real form POST is what makes
 //      the browser treat the response as a file download, which fetch()/AJAX can't trigger.
+//      Unlike Search, this submit is never a native "submit" event (it's a plain button, and the
+//      POST happens on a different, hidden form), so it never goes through #reportForm's own
+//      native constraint validation on its own - every report type's DateFrom/DateTo already
+//      carry the future-date cap and From<=To min/max wwwroot/js/date-range.js set on them, so
+//      calling #reportForm's own checkValidity()/reportValidity() here reuses that exact same
+//      validation (no separate duplicate date-range check) before anything is copied over or
+//      submitted.
 (function () {
   'use strict';
 
@@ -93,6 +100,16 @@
           } else {
             el.value = '';
           }
+          // Setting .value directly here never fires 'change' (that only happens on real user
+          // interaction, or through wwwroot/js/date-range.js's own 'reset' handling - neither of
+          // which this manual-clear path goes through), so that shared script's min/max sync -
+          // wired to 'change' on each date field - never re-runs. Without this, a date field's
+          // min/max would keep reflecting whatever range was selected before Clear, even though
+          // its value is now blank - confirmed live. Dispatching 'change' lets that existing,
+          // centralized logic recompute normally, with no date-range rules duplicated here.
+          if (el.type === 'date') {
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
         });
         loadResults();
       });
@@ -114,6 +131,14 @@
         return;
       }
       if (errorEl) errorEl.classList.add('d-none');
+
+      // Reuses the exact same native validation date-range.js already set up on this form's
+      // DateFrom/DateTo (future-date cap, From<=To) - reportValidity() also shows the browser's
+      // own validation bubble on the offending field, same as a blocked Search submit would.
+      if (!form.checkValidity()) {
+        form.reportValidity();
+        return;
+      }
 
       // Only the previous round's dynamic fields are cleared - the antiforgery token that the
       // asp-action tag helper injected into this form on page load is left alone.

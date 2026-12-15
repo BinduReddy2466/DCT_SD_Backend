@@ -1,3 +1,4 @@
+using DCT_SD.Helpers;
 using DCT_SD.Helpers.Exceptions;
 using DCT_SD.Models;
 using DCT_SD.Models.Dtos.FailedExtraction;
@@ -35,6 +36,11 @@ public class FailedExtractionController : Controller
         ViewData["ActiveMenu"] = MenuKeys.FailedExtraction;
         ViewData["RegistryOffices"] = await _registryOfficeService.GetAllActiveAsync(cancellationToken);
 
+        if (!TryValidateDateRange(request, out _))
+        {
+            return View(new FailedExtractionResultsViewModel { Result = new PagedResult<FailedExtractionListItemDto> { PageNumber = 1, PageSize = 25 }, HasAnyRecords = await _failedExtractionService.AnyRecordsExistAsync(cancellationToken) });
+        }
+
         var model = await BuildResultsAsync(request, cancellationToken);
         return View(model);
     }
@@ -42,6 +48,11 @@ public class FailedExtractionController : Controller
     [HttpGet]
     public async Task<IActionResult> Results([FromQuery] FailedExtractionSearchRequestDto request, CancellationToken cancellationToken)
     {
+        if (!TryValidateDateRange(request, out var errorMessage))
+        {
+            return BadRequest(errorMessage);
+        }
+
         var model = await BuildResultsAsync(request, cancellationToken);
         return PartialView("_Results", model);
     }
@@ -131,6 +142,12 @@ public class FailedExtractionController : Controller
             return Json(new { success = false, message = ex.Message });
         }
     }
+
+    // TryValidateModelState catches a malformed/impossible raw value the model binder silently
+    // turned into null; TryValidate then checks From<=To plus the future-date cap.
+    private bool TryValidateDateRange(FailedExtractionSearchRequestDto request, out string? errorMessage) =>
+        DateRangeFilter.TryValidateModelState(ModelState, out errorMessage, "Extraction Date")
+        && DateRangeFilter.TryValidate(request.DateFrom, request.DateTo, out errorMessage, "Extraction Date");
 
     private async Task<FailedExtractionResultsViewModel> BuildResultsAsync(FailedExtractionSearchRequestDto request, CancellationToken cancellationToken)
     {

@@ -1,3 +1,4 @@
+using DCT_SD.Helpers;
 using DCT_SD.Helpers.Exceptions;
 using DCT_SD.Models;
 using DCT_SD.Models.Dtos.Migrations;
@@ -73,17 +74,12 @@ public class MigrationsController : Controller
     // mandatory check is NOT a hard error here (see Index/Results above) - Clear must always be
     // able to resolve to the blank/initial state without tripping a validation error, and the
     // exact-text requirement is fully satisfied by the client-side check on an actual Search click.
-    private static bool TryValidateDateRange(MigrationSearchRequestDto request, out string? errorMessage)
-    {
-        if (request.DateFrom.HasValue && request.DateTo.HasValue && request.DateFrom.Value.Date > request.DateTo.Value.Date)
-        {
-            errorMessage = "Migration Date From must be on or before Migration Date To.";
-            return false;
-        }
-
-        errorMessage = null;
-        return true;
-    }
+    // Delegates to the shared Helpers/DateRangeFilter (TryValidateModelState catches a malformed/
+    // impossible raw value the model binder silently turned into null; TryValidate then checks
+    // From<=To plus the future-date cap) instead of duplicating either comparison here.
+    private bool TryValidateDateRange(MigrationSearchRequestDto request, out string? errorMessage) =>
+        DateRangeFilter.TryValidateModelState(ModelState, out errorMessage, "Migration Date")
+        && DateRangeFilter.TryValidate(request.DateFrom, request.DateTo, out errorMessage, "Migration Date");
 
     [HttpGet]
     public async Task<IActionResult> Details(int id, CancellationToken cancellationToken)

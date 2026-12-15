@@ -106,23 +106,9 @@
   }
 
   document.addEventListener('DOMContentLoaded', function () {
-    // Migration Date From/To mutual restriction (task section 5) - same native min/max pattern
-    // already used for Root Source Path History's date range in rd-config.js. form.reset()
-    // (Clear) fires a native 'reset' event, which is also where the restrictions themselves get
-    // cleared (task section 7's "reset date picker minimum and maximum restrictions").
-    var dateFrom = document.getElementById('DateFrom');
-    var dateTo = document.getElementById('DateTo');
-    if (dateFrom && dateTo) {
-      dateFrom.addEventListener('change', function () { dateTo.min = dateFrom.value || ''; });
-      dateTo.addEventListener('change', function () { dateFrom.max = dateTo.value || ''; });
-      var searchForm = dateFrom.closest('form');
-      if (searchForm) {
-        searchForm.addEventListener('reset', function () {
-          dateTo.min = '';
-          dateFrom.max = '';
-        });
-      }
-    }
+    // Migration Date From/To mutual restriction, including the future-date cap, is handled
+    // generically for every date-range pair in the app by wwwroot/js/date-range.js - no
+    // page-specific wiring needed here.
 
     // --- Reprocess (list row action, shown when Migration Status = Failed Migration) - a small,
     // self-contained Remarks-validated modal living in Index.cshtml (not swapped out by

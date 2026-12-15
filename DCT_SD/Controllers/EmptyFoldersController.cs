@@ -1,3 +1,4 @@
+using DCT_SD.Helpers;
 using DCT_SD.Models;
 using DCT_SD.Models.Dtos.EmptyFolders;
 using DCT_SD.Services;
@@ -25,6 +26,11 @@ public class EmptyFoldersController : Controller
         ViewData["ActiveMenu"] = MenuKeys.EmptyFolders;
         ViewData["RegistryOffices"] = await _registryOfficeService.GetAllActiveAsync(cancellationToken);
 
+        if (!TryValidateDateRange(request, out _))
+        {
+            return View(new PagedResult<EmptyFolderListItemDto> { PageNumber = 1, PageSize = 25 });
+        }
+
         var result = await _emptyFolderService.SearchAsync(request, cancellationToken);
         return View(result);
     }
@@ -32,7 +38,18 @@ public class EmptyFoldersController : Controller
     [HttpGet]
     public async Task<IActionResult> Results([FromQuery] EmptyFolderSearchRequestDto request, CancellationToken cancellationToken)
     {
+        if (!TryValidateDateRange(request, out var errorMessage))
+        {
+            return BadRequest(errorMessage);
+        }
+
         var result = await _emptyFolderService.SearchAsync(request, cancellationToken);
         return PartialView("_Results", result);
     }
+
+    // TryValidateModelState catches a malformed/impossible raw value the model binder silently
+    // turned into null; TryValidate then checks From<=To plus the future-date cap.
+    private bool TryValidateDateRange(EmptyFolderSearchRequestDto request, out string? errorMessage) =>
+        DateRangeFilter.TryValidateModelState(ModelState, out errorMessage)
+        && DateRangeFilter.TryValidate(request.DateFrom, request.DateTo, out errorMessage);
 }
