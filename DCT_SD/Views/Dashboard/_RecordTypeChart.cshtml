@@ -89,6 +89,22 @@
 
     double R(double value) => Math.Round(value, 2);
 
+    // Razor reserves the literal tag name "text" as its own non-rendering markup-transition
+    // pseudo-element (hence RZ1023 - "<text>...</text> cannot contain attributes" - if written as
+    // a normal tag here), so every actual SVG <text> element below is built as a controlled raw
+    // string instead of markup, with its own content HTML-encoded, and returned as IHtmlContent so
+    // Razor writes it unescaped. Avoids escape tricks (e.g. splitting the tag name with an empty
+    // @-expression) that are fragile for closing tags specifically - Razor only evaluates such an
+    // expression in an OPENING tag's name, not a closing one, which silently emits the literal,
+    // invalid closing tag text and breaks the surrounding SVG's rendering.
+    Microsoft.AspNetCore.Html.IHtmlContent VText(string cssClass, double x, double y, string content, string? anchor = null)
+    {
+        var anchorAttr = anchor is null ? "" : $" text-anchor=\"{anchor}\"";
+        var encoded = System.Net.WebUtility.HtmlEncode(content);
+        return new Microsoft.AspNetCore.Html.HtmlString(
+            $"<text class=\"{cssClass}\" x=\"{x.ToString(System.Globalization.CultureInfo.InvariantCulture)}\" y=\"{y.ToString(System.Globalization.CultureInfo.InvariantCulture)}\"{anchorAttr}>{encoded}</text>");
+    }
+
     const int ChartWidth = 640;
     const int ChartHeight = 300;
     const int MarginLeft = 42;
@@ -128,7 +144,7 @@
                     var gy = R(MarginTop + PlotHeight - ((double)PlotHeight * g / GridlineSteps));
                     var gvalue = axisMax * g / GridlineSteps;
                     <line class="vbar-gridline" x1="@MarginLeft" y1="@gy" x2="@(ChartWidth - MarginRight)" y2="@gy" />
-                    <te@("")xt class="vbar-axis-label" x="@(MarginLeft - 8)" y="@(R(gy + 3))" text-anchor="end">@gvalue.ToString("N0")</te@("")xt>
+                    @VText("vbar-axis-label", MarginLeft - 8, R(gy + 3), gvalue.ToString("N0"), "end")
                 }
 
                 @for (var i = 0; i < p.Stats.Length; i++)
@@ -141,15 +157,15 @@
                     var wrapped = WrapLabel(stat.Label);
 
                     <rect x="@(R(slotCenter - barWidth / 2))" y="@barY" width="@(R(barWidth))" height="@barHeight" rx="3" fill="@color" />
-                    <te@("")xt class="vbar-value" x="@slotCenter" y="@(R(barY - 6))">@N(stat.Value)</te@("")xt>
+                    @VText("vbar-value", slotCenter, R(barY - 6), N(stat.Value))
                     @if (wrapped.Line2 == null)
                     {
-                        <te@("")xt class="vbar-label" x="@slotCenter" y="@(ChartHeight - MarginBottom + 16)">@wrapped.Line1</te@("")xt>
+                        @VText("vbar-label", slotCenter, ChartHeight - MarginBottom + 16, wrapped.Line1)
                     }
                     else
                     {
-                        <te@("")xt class="vbar-label" x="@slotCenter" y="@(ChartHeight - MarginBottom + 16)">@wrapped.Line1</te@("")xt>
-                        <te@("")xt class="vbar-label" x="@slotCenter" y="@(ChartHeight - MarginBottom + 30)">@wrapped.Line2</te@("")xt>
+                        @VText("vbar-label", slotCenter, ChartHeight - MarginBottom + 16, wrapped.Line1)
+                        @VText("vbar-label", slotCenter, ChartHeight - MarginBottom + 30, wrapped.Line2)
                     }
                 }
 
