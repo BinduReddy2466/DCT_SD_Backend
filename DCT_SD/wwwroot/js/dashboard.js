@@ -42,6 +42,41 @@
     var liveRefreshUrl = card ? card.getAttribute('data-dashboard-live-refresh-url') : null;
     if (!card || !summaryContainer || !resultsContainer || !liveRefreshUrl) return;
 
+    // STEP 15 (2026-12-17, Summary Cards and Charts) - Record Type selector (Folder/Entry
+    // Record/Images) for the two Record Type-specific charts in _StatsSummary.cshtml. The
+    // selected Record Type is tracked in this closure variable, NOT in the DOM, because
+    // liveRefresh (below) replaces summaryContainer's entire innerHTML on every tick - anything
+    // stored only on the old DOM nodes (a class, a data attribute) would be destroyed along with
+    // them. A SINGLE delegated click listener is attached to summaryContainer itself (never
+    // replaced - only its CHILDREN are swapped), so this never needs to be re-wired after a
+    // refresh and can never accumulate duplicate listeners the way re-attaching one per button
+    // on every tick would. applyRecordTypeSelection() re-applies the remembered selection to
+    // whatever panels/tabs currently exist in the DOM - called once now (for the initial
+    // server-rendered markup) and again after every successful liveRefresh apply below, so a
+    // selected Record Type survives an automatic refresh instead of resetting to the server's
+    // own default (client requirement, section 10).
+    var selectedRecordType = 'Folder';
+
+    function applyRecordTypeSelection() {
+      var tabs = summaryContainer.querySelectorAll('[data-record-type-tab]');
+      for (var i = 0; i < tabs.length; i++) {
+        var isActive = tabs[i].getAttribute('data-record-type-tab') === selectedRecordType;
+        tabs[i].classList.toggle('is-active', isActive);
+        tabs[i].setAttribute('aria-selected', isActive ? 'true' : 'false');
+      }
+      var panels = summaryContainer.querySelectorAll('[data-record-type-panel]');
+      for (var j = 0; j < panels.length; j++) {
+        panels[j].hidden = panels[j].getAttribute('data-record-type-panel') !== selectedRecordType;
+      }
+    }
+
+    summaryContainer.addEventListener('click', function (e) {
+      var tab = e.target.closest ? e.target.closest('[data-record-type-tab]') : null;
+      if (!tab) return;
+      selectedRecordType = tab.getAttribute('data-record-type-tab');
+      applyRecordTypeSelection();
+    });
+
     // STEP 13 (2026-12-10 Dashboard review) - the initial server-rendered page load is itself a
     // response that may have been clamped/normalized (e.g. a stale bookmark's pageNumber, or an
     // unsupported pageSize) - reconcile the URL against it once up front, the same way every later
@@ -69,6 +104,11 @@
       new MutationObserver(bumpGeneration).observe(summaryContainer, { childList: true });
       new MutationObserver(bumpGeneration).observe(resultsContainer, { childList: true });
     }
+
+    // Sync once against the initial server-rendered markup (matches the server's own default
+    // Record Type, so this is a no-op on a normal load, but keeps JS state and DOM state
+    // consistent by construction rather than by coincidence).
+    applyRecordTypeSelection();
 
     // Our OWN private in-flight flag - deliberately never the shared aria-busy attribute
     // list-page.js owns (see above) - guards only against two overlapping liveRefresh fetches of
@@ -152,6 +192,13 @@
           if (!fragments) return; // invalid/unexpected response - preserve both sections as-is
           summaryContainer.innerHTML = fragments.summaryFragment.innerHTML;
           resultsContainer.innerHTML = fragments.resultsFragment.innerHTML;
+
+          // Re-apply the remembered Record Type selection to the freshly-rendered summary markup
+          // - this innerHTML assignment just destroyed whatever is-active/hidden state the old
+          // nodes had, but selectedRecordType itself lives in this closure, not in the DOM, so it
+          // survived untouched (client requirement, section 10: a selected Record Type remains
+          // selected after automatic refresh).
+          applyRecordTypeSelection();
 
           // STEP 13 (2026-12-10 Dashboard review) - reconcile the URL against this tick's actual
           // PageNumber/PageSize too. Reached only past all three staleness checks above, so a

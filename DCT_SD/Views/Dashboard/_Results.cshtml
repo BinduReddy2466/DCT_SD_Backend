@@ -8,10 +8,11 @@
     // reviewed specs), this table's own written criteria asks for the literal word.
     string Cell(int? value) => value.HasValue ? value.Value.ToString("N0") : "N/A";
 
-    // Each RD contributes exactly 2 consecutive rows (Folder, then Images) - alternating a subtle
-    // background tint per RD *pair* (not per row) makes that pairing readable at a glance and
-    // keeps adjacent RDs easy to tell apart, without a heavier border treatment. Toggled once per
-    // distinct RdCode encountered, not once per row.
+    // Each RD contributes exactly 3 consecutive rows (Folder, then Entry Record, then Images -
+    // Step 14, 2026-12-17 final table integration) - alternating a subtle background tint per RD
+    // *group* (not per row) makes that grouping readable at a glance and keeps adjacent RDs easy to
+    // tell apart, without a heavier border treatment. Toggled once per distinct RdCode
+    // encountered, not once per row.
     string? lastRdCode = null;
     var altPair = false;
 }
@@ -31,25 +32,22 @@
                 <th>RD Name</th>
                 <th>Record Type</th>
                 <th>Fetched</th>
-                <th>WIP</th>
-                <th>Ready for Migration</th>
                 <th>Manual Validation</th>
-                <th>Incomplete Extraction</th>
+                <th>Empty Folders</th>
+                <th>Failed Extraction</th>
                 <th>Migrated</th>
                 <th>Failed Migration</th>
-                <th>Empty Folders</th>
                 <th>Duplicate SD</th>
                 <th>Confirmed Duplicate</th>
                 <th>Inserted</th>
-                <th>N/A</th>
+                <th>Others</th>
                 <th>Activated</th>
-                <th>Total</th>
             </tr>
         </thead>
         <tbody>
             @if (Model.Items.Count == 0)
             {
-                <tr><td colspan="17" class="text-center text-muted py-4">No records found.</td></tr>
+                <tr><td colspan="14" class="text-center text-muted py-4">No records found.</td></tr>
             }
             else
             {
@@ -64,22 +62,19 @@
                         <td><span class="chip-mono">@row.RdCode</span></td>
                         <td class="fw-medium cell-ellipsis" title="@row.RdName">@row.RdName</td>
                         <td>
-                            <span class="badge @(row.RecordType == "Folder" ? "badge-info" : "badge-neutral")">@row.RecordType</span>
+                            <span class="badge @(row.RecordType == "Folder" ? "badge-info" : row.RecordType == "Entry Record" ? "badge-warn" : "badge-neutral")">@row.RecordType</span>
                         </td>
-                        <td>@row.Fetched</td>
-                        <td>@row.Wip</td>
-                        <td>@Cell(row.ReadyForMigration)</td>
+                        <td>@Cell(row.Fetched)</td>
                         <td>@Cell(row.ManualValidation)</td>
-                        <td>@Cell(row.IncompleteExtraction)</td>
-                        <td>@row.Migrated</td>
-                        <td>@row.FailedMigration</td>
                         <td>@Cell(row.EmptyFolders)</td>
+                        <td>@Cell(row.FailedExtraction)</td>
+                        <td>@Cell(row.Migrated)</td>
+                        <td>@Cell(row.FailedMigration)</td>
                         <td>@Cell(row.DuplicateSd)</td>
                         <td>@Cell(row.ConfirmedDuplicate)</td>
                         <td>@Cell(row.Inserted)</td>
-                        <td>@Cell(row.NotApplicableOthers)</td>
+                        <td>@Cell(row.Others)</td>
                         <td>@Cell(row.Activated)</td>
-                        <td class="fw-semibold">@row.Total</td>
                     </tr>
                 }
             }
