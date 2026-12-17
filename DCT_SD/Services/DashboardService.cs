@@ -1779,6 +1779,9 @@ public class DashboardService : IDashboardService
                 PageNumber = safePageNumber,
                 PageSize = safePageSize,
             },
+            // Final approved UI layout (2026-12-17) - pure passthrough of this call's own rdCode
+            // parameter, trimmed; never affects any statistic above.
+            CommittedRdCode = string.IsNullOrWhiteSpace(rdCode) ? null : rdCode.Trim(),
         };
     }
 }

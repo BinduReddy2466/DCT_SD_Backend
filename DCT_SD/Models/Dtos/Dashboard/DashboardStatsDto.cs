@@ -13,4 +13,13 @@ public class DashboardStatsDto
 {
     public IReadOnlyList<DashboardRowDto> AllRows { get; set; } = Array.Empty<DashboardRowDto>();
     public PagedResult<DashboardRowDto> Table { get; set; } = new();
+
+    // Final approved UI layout (2026-12-17, Conditional RD-specific Charts) - the RD Code the
+    // caller actually committed (GetStatsAsync's own `rdCode` parameter, trimmed; null when none
+    // was supplied), echoed back so _Results.cshtml can decide whether to show the RD scope
+    // description/Record Type Overview chart at all - distinct from Table.Items.Count, which alone
+    // cannot tell "no RD committed, showing a page of many RDs" apart from "a committed RD
+    // happened to be the last one on its page" (a coincidental 3-row page would otherwise look
+    // identical to a genuine single-RD search). Never influences any statistic - presentation-only.
+    public string? CommittedRdCode { get; set; }
 }
