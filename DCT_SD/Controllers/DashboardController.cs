@@ -28,27 +28,25 @@ public class DashboardController : Controller
         return View(stats);
     }
 
-    // AJAX partial-view swap target for the statistics table (and, since the Final Approved UI
-    // Layout revision of 2026-12-17, the conditional RD-specific scope text/chart that now live
-    // INSIDE the same #dashboard-results container) - used exclusively by list-page.js
-    // (pagination links, page-size change, RD Code filter Search/Clear). This endpoint's own
-    // contract (Step 12, 2026-12-09 Dashboard review) is unchanged: list-page.js still just swaps
-    // this response's bare HTML directly into #dashboard-results, with no awareness of what's
-    // inside it - passing the full stats DTO (rather than just stats.Table) lets _Results.cshtml
-    // itself decide whether to render the scope text/chart above the table, so Search/Clear
-    // update the chart immediately without any change to list-page.js.
+    // AJAX partial-view swap target for the statistics table ONLY - used exclusively by
+    // list-page.js (pagination links, page-size change, RD Code filter Search/Clear). This
+    // contract is deliberately left unchanged (Step 12, 2026-12-09 Dashboard review): list-page.js
+    // swaps this response's bare HTML directly into the narrow #dashboard-results container, so
+    // returning anything wider here (e.g. summary cards/charts) would insert a duplicate copy of
+    // them inside that container on every filter/pagination/page-size action.
     [HttpGet]
     public async Task<IActionResult> Results(string? rdCode, int pageNumber = 1, int pageSize = 25, CancellationToken cancellationToken = default)
     {
         var stats = await _dashboardService.GetStatsAsync(rdCode, pageNumber, pageSize, cancellationToken);
-        return PartialView("_Results", stats);
+        return PartialView("_Results", stats.Table);
     }
 
     // STEP 12 (2026-12-09 Dashboard review) - Dashboard-specific automatic-refresh endpoint,
     // called ONLY by dashboard.js's own periodic poll (never by list-page.js/the shared pagination
     // helper - see Results' own comment above for why that endpoint's contract must stay separate).
-    // One GetStatsAsync call, same as Results, rendering the single #dashboard-results fragment
-    // (table, plus any conditional RD scope text/chart) from the SAME call via _LiveRefresh.
+    // One GetStatsAsync call, same as Results, but renders BOTH the summary cards/charts and the
+    // results table from the SAME call via _LiveRefresh, so a single automatic refresh tick keeps
+    // every Dashboard statistic in sync without any extra DashboardService invocation.
     [HttpGet]
     public async Task<IActionResult> LiveRefresh(string? rdCode, int pageNumber = 1, int pageSize = 25, CancellationToken cancellationToken = default)
     {

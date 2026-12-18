@@ -98,16 +98,6 @@ public class DashboardService : IDashboardService
         return normalized.Length > 0 ? $"path:{normalized}" : $"missing:{source}:{id}";
     }
 
-    // Step 15A (2026-12-18, CL-07 finalization) - adds two per-RdCode count dictionaries together,
-    // used to merge a base provisional count with its own "promoted" (MigrationRecord-based)
-    // replacement contribution for combos that have reached migration (see GetStatsAsync's
-    // promotedEntryFetchedByRd/promotedImageFetchedByRd). Not a Dictionary extension method since
-    // this file is the only caller.
-    private static Dictionary<string, int> MergeCounts(Dictionary<string, int> a, Dictionary<string, int> b) =>
-        a.Keys.Concat(b.Keys)
-            .Distinct(StringComparer.Ordinal)
-            .ToDictionary(k => k, k => a.GetValueOrDefault(k) + b.GetValueOrDefault(k));
-
     // SUPERSEDED (2026-12-19, "Unique Entry Record Counting" business rule correction) -
     // ComputeFetchedEntryRecordCounts (the old FolderPath+EntryNumber provisional identity) and the
     // old per-MigrationRecord.Id-based ComputeEntryRecordMigrationCounts/
@@ -193,8 +183,8 @@ public class DashboardService : IDashboardService
     // counted two independent submissions against the same Entry Number as 2 separate Entry
     // Records - confirmed, by explicit client business decision, to be WRONG going forward for
     // Entry Record specifically; Images' own independent-submission counting is UNCHANGED and
-    // remains correct - see ComputeFetchedImageCounts/ComputeFetchedOthersImageCounts, both
-    // untouched by this correction).
+    // remains correct - see GetStatsAsync's own fetchedImageCounts/ComputeFetchedOthersImageCounts,
+    // both untouched by this correction).
     //
     // Unique Entry Record identity (confirmed, final): RdCode + ONE individual Entry Number -
     // nothing else. Explicitly NOT FolderPath, NOT MigrationRecord.Id, NOT MigrationBatchId, NOT
@@ -208,15 +198,37 @@ public class DashboardService : IDashboardService
     // Entry Record specifically (that limitation only ever existed because FolderPath was part of
     // the identity; Images retains it, since Images' own identity is unaffected by this change).
     //
-    // Fetched: the DISTINCT union, per RdCode, of (a) every individual Entry Number produced by
-    // splitting each OcrExtractionRecords row's EFFECTIVE (Manual-Validation-corrected-where-
-    // present) EntryNumberRange (ComputeEffectiveEntryNumberRangeRows, reused completely unchanged
-    // - the corrected range continues to supersede, never union with, the original) and (b) every
-    // non-blank MigrationRecord.RangeEntryNumber value. A plain set union, grouped only by RdCode +
-    // the Entry Number text itself, needs no exclude-and-replace "promotion" dance at all (the OLD
-    // design's entire reason for one) - the SAME Entry Number contributed by any number of sources
-    // (OCR, Manual Validation correction, one or many MigrationRecords) collapses to one distinct
-    // entry by construction. A MigrationRecord with a null/blank RangeEntryNumber (pre-dating the
+    // Fetched (FURTHER REVISED 2026-12-20, "Fetched Must Reflect Actual Persisted Migration Data"
+    // business rule correction - supersedes this method's own original Fetched definition
+    // immediately below this note, which is left in place only as historical context): Fetched is
+    // now the DISTINCT count, per RdCode, of every non-blank MigrationRecord.RangeEntryNumber value
+    // ALONE - i.e. an actual persisted MigrationRecord must exist for an Entry Number to count as
+    // Fetched. Per explicit client instruction ("Fetched Entry Records must be based on actual
+    // persisted MigrationRecords" / "do not anticipate future Entry Number splits... from pending
+    // Manual Validation or OCR records"), the OLD union with sourceEntries (every individual Entry
+    // Number produced by splitting an OcrExtractionRecords row's effective EntryNumberRange, BEFORE
+    // any MigrationRecord exists for it) is REMOVED from Fetched specifically. sourceEntries itself
+    // is NOT removed from this method - pendingIdentities (Rule B below) still needs it, unchanged,
+    // to detect a still-outstanding independent submission for an Entry Number that ALREADY has a
+    // MigrationRecord; only the Fetched COUNT itself no longer includes an Entry Number that has no
+    // MigrationRecord at all (Rule D's own "Fetched from source data, no MigrationRecord" scenario
+    // is therefore retired along with it - an Entry Number with zero MigrationRecords now
+    // contributes to no Entry Record statistic at all, not even Fetched, until a MigrationRecord is
+    // actually created for it). Migrated/Failed Migration/Activated (Rules A-C) are themselves
+    // UNCHANGED by this correction - every key that could ever reach a non-zero bucket already
+    // required a MigrationRecord (hasGroup) to do so, so narrowing the iterated key set to
+    // MigrationRecord-backed keys alone changes nothing about which buckets those keys land in.
+    //
+    // ORIGINAL Fetched definition (2026-12-19, superseded above): the DISTINCT union, per RdCode,
+    // of (a) every individual Entry Number produced by splitting each OcrExtractionRecords row's
+    // EFFECTIVE (Manual-Validation-corrected-where-present) EntryNumberRange
+    // (ComputeEffectiveEntryNumberRangeRows, reused completely unchanged - the corrected range
+    // continues to supersede, never union with, the original) and (b) every non-blank
+    // MigrationRecord.RangeEntryNumber value. A plain set union, grouped only by RdCode + the Entry
+    // Number text itself, needs no exclude-and-replace "promotion" dance at all (the OLD design's
+    // entire reason for one) - the SAME Entry Number contributed by any number of sources (OCR,
+    // Manual Validation correction, one or many MigrationRecords) collapses to one distinct entry
+    // by construction. A MigrationRecord with a null/blank RangeEntryNumber (pre-dating the
     // 2026-12-05 per-split-Entry-Number redesign, or otherwise malformed) cannot be placed into any
     // RdCode+EntryNumber identity at all - per explicit instruction NOT to fabricate one, it
     // contributes to no Entry Record statistic and is instead reported via
@@ -326,9 +338,10 @@ public class DashboardService : IDashboardService
                 AllSuccessful: g.All(x => x.Status is "Migrated" or "N/A" or "All Duplicate"),
                 AllActivated: g.All(x => x.ActivationStatus == "Activated")));
 
-        var fetchedKeys = sourceEntries.Select(s => (s.RdCode, s.EntryNumber))
-            .Concat(migrationRowsWithEntry.Select(x => (x.RdCode, x.EntryNumber)))
-            .ToHashSet();
+        // 2026-12-20 correction (see this method's own "Fetched" doc comment above) - Fetched is
+        // now driven ONLY by migrationRowsWithEntry (actual persisted MigrationRecords); sourceEntries
+        // is no longer unioned in here, though it remains used above for pendingIdentities (Rule B).
+        var fetchedKeys = migrationRowsWithEntry.Select(x => (x.RdCode, x.EntryNumber)).ToHashSet();
 
         var fetched = fetchedKeys
             .GroupBy(k => k.RdCode)
@@ -580,38 +593,25 @@ public class DashboardService : IDashboardService
             : $"self:{source}:{id}";
     }
 
-    // Minimal, Dashboard-local shape of one DocumentsJson entry - intentionally NOT
-    // ManualValidationService's own (private) DocumentJsonItem type: that type carries legacy-key
-    // reconciliation and fields (IsDuplicate, RenamedFileName, etc.) that belong to the Manual
-    // Validation/Migration workflow, not to a Fetched count that must stay independent of later
-    // Duplicate Resolution/Document Type correction changes (explicit requirement). System.Text.Json
-    // ignores any JSON properties it doesn't declare, so this is safe against the real
-    // DocumentsJson shape carrying more fields than just this one.
-    private class FetchedImageJsonItem
-    {
-        public string? ImagePath { get; set; }
-    }
-
     private static readonly JsonSerializerOptions FetchedImageJsonOptions = new(JsonSerializerDefaults.Web);
 
     // Step 14 (2026-12-17 final table integration): ParseFetchedImageKeys (the old per-physical-
-    // folder Fetched Images key builder) is REMOVED - its only caller (the old fetchedImageCounts
-    // local variable in GetStatsAsync) was replaced by the Step 5 REVISION per-split-Entry-Record
-    // calculation, ComputeFetchedImageCounts (below) - confirmed via grep no other caller existed.
-    // Its own documented DocumentCount-vs-DocumentsJson shortfall-placeholder convention lives on
-    // unchanged inside ComputeFetchedImageCounts/ComputeFetchedOthersImageCounts, which already
-    // reimplement the same idea via ParseDocumentImageIdentities' own shortfall handling.
+    // folder Fetched Images key builder) is REMOVED - confirmed via grep no other caller existed.
+    // Its documented DocumentCount-vs-DocumentsJson shortfall-placeholder convention is no longer
+    // used by Fetched Images at all (2026-12-20 correction - see fetchedImageCounts in
+    // GetStatsAsync, which reads actual persisted MigrationDocuments rows only); it lives on only
+    // inside ComputeFetchedOthersImageCounts, which still needs it for its own pre-migration
+    // classification.
 
-    // Step 5 REVISION (2026-12-16, client-corrected) - per-individual-image identity key for the
-    // REVISED, per-split-Entry-Record Fetched Images calculation below. Reuses the SAME path-segment
-    // scheme ManualValidationService.DocumentIdentityKey already establishes for the real migration
-    // workflow's own document deduplication (last 4 path segments - RD Code/Entry Folder/Document
-    // Type Folder/File Name - stable across a re-fetch into a new root source path), reviewed and
-    // reused here rather than reinvented, per client instruction ("reuse the actual established
-    // association rules wherever possible"). Reimplemented locally (not calling
-    // ManualValidationService's own private method) to keep this Dashboard calculation independent
-    // of that service - same isolation rationale FetchedImageJsonItem's own comment above already
-    // documents.
+    // Step 5 REVISION (2026-12-16, client-corrected) - per-individual-image identity key, reused by
+    // both GetStatsAsync's own fetchedImageCounts and ComputeFetchedOthersImageCounts below. Reuses
+    // the SAME path-segment scheme ManualValidationService.DocumentIdentityKey already establishes
+    // for the real migration workflow's own document deduplication (last 4 path segments - RD
+    // Code/Entry Folder/Document Type Folder/File Name - stable across a re-fetch into a new root
+    // source path), reviewed and reused here rather than reinvented, per client instruction ("reuse
+    // the actual established association rules wherever possible"). Reimplemented locally (not
+    // calling ManualValidationService's own private method) to keep this Dashboard calculation
+    // independent of that service.
     //
     // Deliberately DIVERGES from DocumentIdentityKey in one respect: DocumentIdentityKey falls back
     // to RenamedFileName when ImagePath is blank, which is safe in ITS OWN narrow use (finding
@@ -639,228 +639,23 @@ public class DashboardService : IDashboardService
         return normalized.Length > 0 ? $"img:{normalized}" : $"missing:{source}:{sourceId}:{itemIndex}";
     }
 
-    // Parses one DocumentsJson blob (either an OcrExtractionRecords original or a
-    // ManualValidationRequest's own corrected copy - both share the identical external shape) into
-    // its distinct DocumentImageIdentityKey values. Malformed/null/blank JSON returns an empty list
-    // (never throws) - same "no usable JSON" handling as ParseFetchedImageKeys above.
-    private static List<string> ParseDocumentImageIdentities(string source, int sourceId, string? documentsJson)
-    {
-        if (string.IsNullOrWhiteSpace(documentsJson))
-        {
-            return [];
-        }
-
-        List<FetchedImageJsonItem>? items;
-        try
-        {
-            items = JsonSerializer.Deserialize<List<FetchedImageJsonItem>>(documentsJson, FetchedImageJsonOptions);
-        }
-        catch (JsonException)
-        {
-            return [];
-        }
-
-        if (items is null)
-        {
-            return [];
-        }
-
-        return items
-            .Select((item, i) => DocumentImageIdentityKey(source, sourceId, i, item.ImagePath))
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-    }
-
-    // Step 5 REVISION (2026-12-16, client-corrected) - Fetched Images, redefined to represent
-    // supporting document images PER APPLICABLE SPLIT ENTRY RECORD (client correction, supersedes
-    // the previous per-physical-folder definition - fetchedImageCounts/ParseFetchedImageKeys above,
-    // which stays untouched and still feeds the live Dashboard "Images" row until the revised
-    // row-integration step). Implemented in isolation only, per client instruction - NOT called
-    // from GetStatsAsync, NOT wired into DashboardRowDto.
-    //
-    // Per-SOURCE cross-product (client requirement #4: "if different titles or processing groups
-    // contribute different document sets, ensure only the applicable documents are associated with
-    // each Entry Record" - confirmed against the real migration workflow's own association rule,
-    // ManualValidationService.BuildMigrationRecordForRangeValue/GetOrCreateMigrationRecordWithTitle:
-    // EVERY title sharing one Entry Number group contributes its OWN full DocumentsJson to EVERY
-    // split rangeValue of that SAME group - a genuine cross-join, already confirmed intended
-    // business behavior for Manual Validation/Migration - never a partitioned subset of documents
-    // per individual Entry Number WITHIN one source). "Source" here uses exactly the same per-row
-    // granularity Step 4's effective-range selection already established per OcrExtractionRecords
-    // row: either that row's own original (range, documents) pair, or - when linked
-    // ManualValidationRequest row(s) exist - EACH linked row's own EFFECTIVE (range, documents)
-    // pair, one source per linked row (never collapsed to a single representative value the way
-    // Step 4's own distinct-text dedup does, because two sibling corrections sharing identical
-    // range TEXT can still carry DIFFERENT DocumentsJson - collapsing them here would silently lose
-    // one source's own images). Each source's own split Entry Numbers are cross-joined ONLY against
-    // that SAME source's own image identities - never against another source's unrelated documents
-    // - exactly matching mandatory scenario "three Entry Records with document sets of 2,2,3 images
-    // -> 7" (three independent single-Entry-Number sources, each with its own disjoint 2/2/3 images,
-    // zero overlap). The final Distinct() per folder/RD is what then correctly collapses duplicate
-    // (entry, image) pairs across sources that genuinely share both the same Entry Number text AND
-    // the same physical image (mandatory scenario "three Entry Records, two Titles referencing the
-    // same two images -> 6, not 12").
-    //
-    // A source's EFFECTIVE documents: that linked ManualValidationRequest row's own DocumentsJson
-    // when it parses to at least one usable image identity, otherwise the OCR row's own original
-    // documents (including that OCR row's own DocumentCount-shortfall placeholders, see below) -
-    // the same no-blind-union, fallback-only-when-blank selection rule Step 4 already established
-    // for EntryNumberRange, applied symmetrically here to DocumentsJson (client requirement #5:
-    // "review whether Manual Validation modifies the applicable supporting document sets as well as
-    // EntryNumberRange... use the authoritative document association data").
-    //
-    // DocumentCount-shortfall placeholders (see ParseFetchedImageKeys above) are computed ONCE per
-    // OCR row, from that row's OWN original DocumentsJson/DocumentCount, and reused as the FALLBACK
-    // document set for every source of that row (whether the row itself, or a linked
-    // ManualValidationRequest with no usable documents of its own) - never recomputed against an
-    // MV row's own corrected documents, since ManualValidationRequest carries no DocumentCount field
-    // of its own to compare against. This is a KNOWN, DOCUMENTED LIMITATION: an undercount in an
-    // EFFECTIVE (Manual-Validation-corrected) document set cannot be detected the same way an OCR
-    // original's can; see this method's caller/report for the full limitation.
-    //
-    // Never reads MigrationRecords/MigrationDocuments at all (client requirement: "must be available
-    // before migration records are created") - purely OcrExtractionRecords + ManualValidationRequests
-    // - so repeated extraction/migration attempts and every migration outcome (success, failure,
-    // duplicate resolution, Others reclassification, migration-side staging renames) structurally
-    // cannot change this count, by construction, not by a special-cased filter.
-    // Step 15A.2 (2026-12-18, CL-07 Fetched Images lifecycle reconciliation - supersedes Step
-    // 15A.1's own representedOcrEntryPairs-only exclude/replace design): Step 15A.1 excluded a
-    // verified source association's ENTIRE image set and relied on the caller to replace it with
-    // that MigrationRecord's own MigrationDocuments - confirmed defect (V07): when a source image
-    // never gets its own MigrationDocument row (duplicate-flagged at creation, incomplete staging,
-    // or any other migration-side exclusion reason), it vanished from Fetched Images entirely,
-    // even though it was genuinely fetched. Per the confirmed business rule ("a fetched image must
-    // not disappear from Fetched Images merely because it is excluded from migration
-    // preparation... Fetched Images must not be derived exclusively from MigrationDocuments after
-    // migration preparation"), this method now RECONCILES at the individual image level instead:
-    // for each (OcrExtractionRecordId, EntryNumber) pair actually consumed by 1+ MigrationRecords
-    // (migrationRecordIdsByOcrEntryPair), the applicable image set for each such MigrationRecord is
-    // the UNION of its own persisted MigrationDocument image identities with any of this source
-    // association's own effective images that have no matching MigrationDocument anywhere among
-    // the records sharing this one source (so a genuinely migrated image is never double-listed
-    // under its own submission, but an unmatched one is never silently dropped either). When
-    // exactly one MigrationRecord consumed this source association (the common case), every
-    // unmatched source image is safely attributed to it. When MORE THAN ONE MigrationRecord shares
-    // one source association (a genuine independent resubmission, CL-07), an unmatched source
-    // image's true owner is ambiguous - per explicit instruction ("verify which source images
-    // belong to each migration submission... do not duplicate the entire source document set into
-    // each parent"), it is never duplicated into every parent; it is instead counted once under
-    // the same provisional per-entry key a not-yet-migrated association would use - a reported,
-    // honest limitation (see this method's caller/report), never a guessed attribution. A source
-    // association with NO MigrationRecord at all is entirely unaffected - unchanged from Step
-    // 15A.1/the original Step 5 design.
-    public static Dictionary<string, int> ComputeFetchedImageCounts(
-        IEnumerable<(int Id, string RdCode, string? FolderPath, string? EntryNumberRange, string? DocumentsJson, int DocumentCount)> ocrRows,
-        ILookup<int, (string? EntryNumberRange, string? DocumentsJson)> manualValidationCorrectionsByOcrId,
-        ILookup<(int OcrExtractionRecordId, string EntryNumber), int>? migrationRecordIdsByOcrEntryPair = null,
-        ILookup<int, string>? migrationDocumentImageKeysByMigrationRecordId = null)
-    {
-        var pairs = new List<(string RdCode, string Key)>();
-
-        foreach (var r in ocrRows)
-        {
-            var folderKey = FetchedFolderKey("image-entry", r.Id, r.FolderPath);
-
-            var ocrImageKeys = ParseDocumentImageIdentities("entry-image", r.Id, r.DocumentsJson);
-            var ocrShortfall = r.DocumentCount - ocrImageKeys.Count;
-            var ocrImageKeysWithShortfall = ocrShortfall > 0
-                ? ocrImageKeys.Concat(Enumerable.Range(0, ocrShortfall).Select(i => $"shortfall:{r.Id}:{i}")).ToList()
-                : ocrImageKeys;
-
-            var mvSources = manualValidationCorrectionsByOcrId[r.Id].ToList();
-
-            var sources = mvSources.Count == 0
-                ? new List<(string? Range, List<string> Images)> { (r.EntryNumberRange, ocrImageKeysWithShortfall) }
-                : mvSources.Select(m =>
-                {
-                    var mvImageKeys = ParseDocumentImageIdentities("entry-image", r.Id, m.DocumentsJson);
-                    return (
-                        Range: string.IsNullOrWhiteSpace(m.EntryNumberRange) ? r.EntryNumberRange : m.EntryNumberRange,
-                        Images: mvImageKeys.Count > 0 ? mvImageKeys : ocrImageKeysWithShortfall);
-                }).ToList();
-
-            foreach (var source in sources)
-            {
-                var entries = EntryNumberCsvParser.Split(source.Range)
-                    .Where(v => v is not null && v.Trim().Length > 0 && !v.Contains(','))
-                    .Distinct(StringComparer.Ordinal)
-                    .ToList();
-
-                if (entries.Count == 0 || source.Images.Count == 0)
-                {
-                    continue;
-                }
-
-                foreach (var entry in entries)
-                {
-                    var migrationRecordIds = migrationRecordIdsByOcrEntryPair is null
-                        ? new List<int>()
-                        : migrationRecordIdsByOcrEntryPair[(r.Id, entry!)].Distinct().ToList();
-
-                    if (migrationRecordIds.Count == 0)
-                    {
-                        // Not yet represented by any MigrationRecord - unchanged provisional
-                        // per-entry behavior (Step 5/15A.1), entirely unaffected.
-                        foreach (var image in source.Images)
-                        {
-                            pairs.Add((r.RdCode, Key: $"{folderKey}|entry:{entry}|image:{image}"));
-                        }
-
-                        continue;
-                    }
-
-                    if (migrationRecordIds.Count == 1)
-                    {
-                        // Common case - exactly one verified submission consumed this source
-                        // association. Every one of its own migrated images, UNIONED with any of
-                        // this source's own images that never got a MigrationDocument (safely
-                        // attributable here - there is only one possible owner), is this
-                        // submission's own applicable Fetched Images contribution.
-                        var migrationRecordId = migrationRecordIds[0];
-                        var ownImages = migrationDocumentImageKeysByMigrationRecordId is null
-                            ? Enumerable.Empty<string>()
-                            : migrationDocumentImageKeysByMigrationRecordId[migrationRecordId];
-                        var union = ownImages.Concat(source.Images).Distinct(StringComparer.Ordinal);
-                        foreach (var imageKey in union)
-                        {
-                            pairs.Add((r.RdCode, Key: $"migration-record:{migrationRecordId}|image:{imageKey}"));
-                        }
-
-                        continue;
-                    }
-
-                    // More than one MigrationRecord shares this one source association - a genuine
-                    // independent resubmission (CL-07). Each submission's own reliably-owned
-                    // (migrated) images are counted under its own identity; a source image with no
-                    // matching MigrationDocument among ANY of them has ambiguous ownership and is
-                    // never duplicated into every parent (see this method's own comment).
-                    var allOwnedImages = migrationRecordIds
-                        .SelectMany(id => migrationDocumentImageKeysByMigrationRecordId is null ? Enumerable.Empty<string>() : migrationDocumentImageKeysByMigrationRecordId[id])
-                        .ToHashSet(StringComparer.Ordinal);
-
-                    foreach (var migrationRecordId in migrationRecordIds)
-                    {
-                        var ownImages = migrationDocumentImageKeysByMigrationRecordId is null
-                            ? Enumerable.Empty<string>()
-                            : migrationDocumentImageKeysByMigrationRecordId[migrationRecordId];
-                        foreach (var imageKey in ownImages.Distinct(StringComparer.Ordinal))
-                        {
-                            pairs.Add((r.RdCode, Key: $"migration-record:{migrationRecordId}|image:{imageKey}"));
-                        }
-                    }
-
-                    foreach (var imageKey in source.Images.Where(img => !allOwnedImages.Contains(img)).Distinct(StringComparer.Ordinal))
-                    {
-                        pairs.Add((r.RdCode, Key: $"{folderKey}|entry:{entry}|image:{imageKey}"));
-                    }
-                }
-            }
-        }
-
-        return pairs
-            .GroupBy(p => p.RdCode)
-            .ToDictionary(g => g.Key, g => g.Select(p => p.Key).Distinct(StringComparer.Ordinal).Count());
-    }
+    // SUPERSEDED (2026-12-20, "Fetched Must Reflect Actual Persisted Migration Data" business rule
+    // correction) - ComputeFetchedImageCounts and its own ParseDocumentImageIdentities helper
+    // (the Step 5 REVISION/Step 15A.2 per-split-Entry-Record calculation, which anticipated Fetched
+    // Images from OcrExtractionRecords/ManualValidationRequests source documents even before any
+    // MigrationRecord existed) are REMOVED - confirmed via grep no other caller existed. Per the
+    // client's explicit instruction ("do not anticipate future image associations from pending
+    // Manual Validation or OCR records"), Fetched Images is now computed directly from actual
+    // persisted MigrationDocuments rows only - see GetStatsAsync's own fetchedImageCounts (which
+    // generalizes the identity scheme this method's own orphan/untraceable fallback already used,
+    // to every MigrationDocuments row, not just that fallback subset). Images' own CL-07
+    // independent-submission counting, and the per-(OcrExtractionRecordId, EntryNumber) source-
+    // association relationships (representedOcrEntryPairs/migrationRecordIdsByOcrEntryPair/
+    // migrationDocumentImageKeysByMigrationRecordId), remain exactly as before - this correction
+    // changes ONLY which rows participate in the count (actual MigrationDocuments, never an
+    // anticipated/not-yet-migrated source document), not the identity/dedup scheme itself. See this
+    // correction's own report for the full before/after reconciliation and its reviewed interaction
+    // with Others' own (unchanged, still pre-migration by confirmed design) lifecycle.
 
     // STEP 12 REVISION (2026-12-17, superseding the earlier Step 12A MigrationDocuments-only
     // extension, per client's confirmed Others business workflow): genuine Others documents are
@@ -1175,15 +970,12 @@ public class DashboardService : IDashboardService
             .GroupBy(r => r.RdCode)
             .ToDictionary(g => g.Key, g => g.Select(r => r.Key).Distinct(StringComparer.Ordinal).Count());
 
-        // Fetched Images - Step 14 (2026-12-17 final table integration) established the Step 5
-        // REVISION per-split-Entry-Record calculation basis (ComputeFetchedImageCounts), superseding
-        // the old per-physical-folder definition this used to compute inline via
-        // ParseFetchedImageKeys (that method/local variable is obsolete and removed - confirmed via
-        // grep no other caller exists). Step 15A/15A.1 (2026-12-18, CL-07 finalization) moved the
-        // actual ComputeFetchedImageCounts call further down this method (see
-        // fetchedImageCountsBySplitEntryRecord below, near entryFetchedCounts) because it now needs
-        // representedOcrEntryPairs, which in turn depends on migrationTitleFolderRows - not yet
-        // built at this point in the method.
+        // Fetched Images - see fetchedImageCounts further down this method (near
+        // entryFetchedCounts), computed directly from actual persisted MigrationDocuments rows per
+        // the 2026-12-20 "Fetched Must Reflect Actual Persisted Migration Data" business rule
+        // correction (superseding the Step 5 REVISION/Step 15A.2 OCR/Manual-Validation-anticipated
+        // design, and the original Step 1-era per-physical-folder ParseFetchedImageKeys before
+        // that - both confirmed removed, no other caller).
 
         // Failed Extraction (revised Dashboard STEP 2, 2026-12-15) - distinct PHYSICAL FOLDER count
         // per RD from FailedExtractionRecords, reusing failedExtractionPathRows above (no extra
@@ -1445,16 +1237,6 @@ public class DashboardService : IDashboardService
             .Where(t => t.OcrExtractionRecordId.HasValue)
             .ToLookup(t => (t.OcrExtractionRecordId!.Value, EntryNumber: t.RangeEntryNumber ?? string.Empty), t => t.MigrationRecordId);
 
-        // Step 15A.2 - MigrationRecord Ids with NO traceable OcrExtractionRecordId link on ANY of
-        // their Titles (legacy/untraceable rows) - these can never be reached via
-        // migrationRecordIdsByOcrEntryPair at all (there is no source pair key leading to them), so
-        // their own MigrationDocuments need a separate, unconditional fallback below
-        // (orphanImageFetchedByRd) to avoid silently dropping their images to zero.
-        var migrationRecordIdsWithTraceableSource = migrationTitleFolderRows
-            .Where(t => t.OcrExtractionRecordId.HasValue)
-            .Select(t => t.MigrationRecordId)
-            .ToHashSet();
-
         // Final business rule correction (2026-12-19, Unique Entry Record Counting) - unique Entry
         // Record identity is now RdCode+individual Entry Number ONLY (never FolderPath,
         // MigrationRecord.Id, MigrationBatchId, RequestNumber, OcrExtractionRecordId, FetchRunId,
@@ -1519,54 +1301,39 @@ public class DashboardService : IDashboardService
             .Select(d => new { d.Id, d.MigrationRecordId, d.SourceImagePath })
             .ToListAsync(cancellationToken);
 
-        // Step 17A (2026-12-19, REG-18 correction): the old `alreadyMigratedIdentityKeys` (a
-        // broad, cross-submission FolderPath+EntryNumber+OriginalImageIdentity key with no
-        // submission-level disambiguator) is REMOVED - confirmed to wrongly suppress an unrelated,
-        // independent submission's genuine Others classification. ComputeFetchedOthersImageCounts
-        // now takes migrationRecordIdsByOcrEntryPair/migrationDocumentImageKeysByMigrationRecordId
-        // directly (built above, already consumed by ComputeFetchedImageCounts below - no new
-        // query) for its own source-association-aware exclusion instead - see that method's own
-        // comment for the full corrected design.
+        // Still needed: Others (ComputeFetchedOthersImageCounts below) keeps its own
+        // migrationRecordIdsByOcrEntryPair/migrationDocumentImageKeysByMigrationRecordId-based
+        // source-association-aware exclusion exactly as before - unaffected by this correction.
         var rdCodeByMigrationRecordId = migrationParentRows.ToDictionary(m => m.Id, m => m.RdCode);
 
         // Step 15A.2 - per-MigrationRecord own image identity set (SourceImagePath-based, stable
-        // across migration-side filename changes/reprocessing), fed into ComputeFetchedImageCounts
-        // below for the actual per-image reconciliation (source images unioned with, not replaced
-        // by, each verified submission's own migrated images).
+        // across migration-side filename changes/reprocessing) - still needed by
+        // ComputeFetchedOthersImageCounts below for its own source-association-aware exclusion.
         var migrationDocumentImageKeysByMigrationRecordId = allMigrationDocumentRows
             .ToLookup(d => d.MigrationRecordId, d => DocumentImageIdentityKey("entry-migration-image", d.MigrationRecordId, d.Id, d.SourceImagePath));
 
-        // Step 15A.2 - orphan fallback: a MigrationRecord with NO traceable OcrExtractionRecordId
-        // link on any of its Titles (legacy data) can never be reached by
-        // migrationRecordIdsByOcrEntryPair's own per-source-pair reconciliation inside
-        // ComputeFetchedImageCounts below (there is no source pair key leading to it) - its own
-        // MigrationDocuments need this separate, unconditional contribution instead, or they would
-        // silently vanish from Fetched Images entirely. A document whose MigrationRecordId does
-        // not resolve to an RdCode (should not occur in practice - both queries scope by RdCode !=
-        // null) is defensively excluded rather than guessed.
-        var orphanImageFetchedByRd = allMigrationDocumentRows
-            .Where(d => !migrationRecordIdsWithTraceableSource.Contains(d.MigrationRecordId))
+        // Final business rule correction (2026-12-20, "Fetched Must Reflect Actual Persisted
+        // Migration Data") - Fetched Images is no longer anticipated from OCR/Manual Validation
+        // source documents (the old ComputeFetchedImageCounts/orphan-merge design, REMOVED - see
+        // that method's own SUPERSEDED comment); it is now the distinct count, per RD, of actual
+        // persisted MigrationDocuments rows alone, generalizing the identity scheme the old orphan
+        // fallback already used (migration-record:{Id}|image:{DocumentImageIdentityKey}) to EVERY
+        // MigrationDocuments row, not just the previously-untraceable subset - this preserves
+        // Images' own CL-07 independent-submission counting (each MigrationRecord's own documents
+        // counted under its own identity, never collapsed across independent resubmissions sharing
+        // the same physical image path) while dropping every pre-migration anticipation. An Entry
+        // Record with no MigrationRecord created yet therefore shows Fetched Images = 0, not a
+        // projected/anticipated count - consistent with the same correction's Entry Record change.
+        // A document whose MigrationRecordId does not resolve to an RdCode (should not occur in
+        // practice - both queries scope by RdCode != null) is defensively excluded rather than
+        // guessed.
+        var fetchedImageCounts = allMigrationDocumentRows
             .Select(d => (
                 RdCode: rdCodeByMigrationRecordId.GetValueOrDefault(d.MigrationRecordId, string.Empty),
                 Key: $"migration-record:{d.MigrationRecordId}|image:{DocumentImageIdentityKey("entry-migration-image", d.MigrationRecordId, d.Id, d.SourceImagePath)}"))
             .Where(x => x.RdCode.Length > 0)
             .GroupBy(x => x.RdCode)
             .ToDictionary(g => g.Key, g => g.Select(x => x.Key).Distinct(StringComparer.Ordinal).Count());
-
-        // Fetched Images - Step 15A.2 (2026-12-18, CL-07 Fetched Images lifecycle reconciliation):
-        // ComputeFetchedImageCounts now reconciles at the INDIVIDUAL IMAGE level for every verified
-        // (represented) source association, rather than excluding the whole association and
-        // separately replacing it (Step 15A.1's own design, which undercounted a source image that
-        // never got its own MigrationDocument row - confirmed V07 defect, see this step's report).
-        // orphanImageFetchedByRd is merged in for the legacy/untraceable records
-        // ComputeFetchedImageCounts structurally cannot reach.
-        var fetchedImageCountsBySplitEntryRecord = MergeCounts(
-            ComputeFetchedImageCounts(
-                ocrFolderAndDocRows.Select(r => (r.Id, r.RdCode, r.FolderPath, r.EntryNumberRange, r.DocumentsJson, r.DocumentCount)),
-                manualValidationCorrectionsByOcrId,
-                migrationRecordIdsByOcrEntryPair,
-                migrationDocumentImageKeysByMigrationRecordId),
-            orphanImageFetchedByRd);
 
         // Document Type lookup codes (unfiltered by IsActive - matches ManualValidationService's
         // own documentTypeLookup build exactly, ManualValidationService.cs:1217-1219/1549-1551, so
@@ -1715,7 +1482,7 @@ public class DashboardService : IDashboardService
                 RdCode = rd.Code,
                 RdName = rd.Name,
                 RecordType = "Images",
-                Fetched = fetchedImageCountsBySplitEntryRecord.GetValueOrDefault(rd.Code),
+                Fetched = fetchedImageCounts.GetValueOrDefault(rd.Code),
                 ManualValidation = null,
                 EmptyFolders = null,
                 FailedExtraction = null,
@@ -1779,9 +1546,6 @@ public class DashboardService : IDashboardService
                 PageNumber = safePageNumber,
                 PageSize = safePageSize,
             },
-            // Final approved UI layout (2026-12-17) - pure passthrough of this call's own rdCode
-            // parameter, trimmed; never affects any statistic above.
-            CommittedRdCode = string.IsNullOrWhiteSpace(rdCode) ? null : rdCode.Trim(),
         };
     }
 }

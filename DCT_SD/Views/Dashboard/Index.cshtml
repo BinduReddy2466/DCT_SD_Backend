@@ -5,6 +5,12 @@
     var q = Context.Request.Query;
 }
 
+@*
+<div id="dashboard-summary">
+    @await Html.PartialAsync("_StatsSummary", Model.AllRows)
+</div>
+*@
+
 <div class="card p-0" id="dashboardStatsCard" data-dashboard-live-refresh-url="@Url.Action("LiveRefresh")">
     <div class="p-4 border-bottom">
         <div class="d-flex flex-wrap align-items-end justify-content-between gap-3">
@@ -41,7 +47,7 @@
     </div>
 
     <div id="dashboard-results">
-        @await Html.PartialAsync("_Results", Model)
+        @await Html.PartialAsync("_Results", Model.Table)
     </div>
 </div>
 

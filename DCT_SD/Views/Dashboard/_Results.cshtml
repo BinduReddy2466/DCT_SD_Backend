@@ -1,17 +1,7 @@
 @using DCT_SD.Models.Dtos.Dashboard
 @using DCT_SD.Models.ViewModels
-@model DashboardStatsDto
+@model DCT_SD.Models.PagedResult<DashboardRowDto>
 @{
-    // Final approved UI layout (2026-12-17, Conditional RD-specific Charts) - this partial's own
-    // Model widened from PagedResult<DashboardRowDto> (just the table) to the full
-    // DashboardStatsDto, so a single AJAX swap of THIS container (list-page.js's existing
-    // Search/Clear/pagination mechanism, via DashboardController.Results - unchanged contract,
-    // only its own PartialView argument changed) can carry the RD scope description and the
-    // conditional Record Type Overview chart along with the table in one response, with no change
-    // to list-page.js itself (it only ever swaps this container's raw HTML - it has no knowledge
-    // of what's inside it).
-    var table = Model.Table;
-
     // Literal "N/A" (2026-12-04 Dashboard spec review) - the Dashboard spec explicitly says twice
     // ("For statuses that are not applicable to Folders/Images, the system shall display N/A") -
     // unlike Migration Monitoring/Manual Validation's own "—" convention (their own, separately
@@ -25,37 +15,6 @@
     // encountered, not once per row.
     string? lastRdCode = null;
     var altPair = false;
-
-    // A committed RD Code is shown as a scope description, and its own Record Type Overview chart
-    // is shown, ONLY when it resolved to data - a committed-but-unmatched RD Code (Table.Items
-    // empty) falls straight through to this table's own existing "No records found" row below,
-    // with no chart and no stale/global chart data (client requirement, section 5) - never
-    // distinguished from "no RD committed at all" by row COUNT alone (a default, unfiltered page
-    // could coincidentally also show exactly 3 rows - see DashboardStatsDto.CommittedRdCode's own
-    // comment), only by whether CommittedRdCode itself is set.
-    var hasCommittedRd = !string.IsNullOrWhiteSpace(Model.CommittedRdCode);
-    var committedRows = hasCommittedRd ? table.Items.Where(r => r.RdCode == Model.CommittedRdCode).ToList() : new List<DashboardRowDto>();
-    var showChart = hasCommittedRd && committedRows.Count == 3;
-    var committedRdName = committedRows.Select(r => r.RdName).FirstOrDefault();
-}
-
-@if (hasCommittedRd)
-{
-    <div class="dashboard-scope-text mb-3" data-dashboard-scope>
-        @if (showChart)
-        {
-            <span>Showing Registry of Deeds Statistics for <strong>@Model.CommittedRdCode@(string.IsNullOrWhiteSpace(committedRdName) ? "" : " - " + committedRdName)</strong>.</span>
-        }
-        else
-        {
-            <span>No configured Registry of Deeds matches RD Code <strong>@Model.CommittedRdCode</strong>.</span>
-        }
-    </div>
-}
-
-@if (showChart)
-{
-    @await Html.PartialAsync("_RecordTypeChart", committedRows)
 }
 
 <!-- STEP 13 (2026-12-10 Dashboard review) - exposes the ACTUAL PageNumber/PageSize this response
@@ -63,7 +22,7 @@
      metadata rather than something read off the visible "Page X of Y" text. Always rendered, even
      when Model.Items is empty, so list-page.js's/dashboard.js's shared syncPageStateToUrl helper
      can correct the browser URL safely for every response, including a zero-matching-records one. -->
-<div data-list-page-state hidden data-page-number="@table.PageNumber" data-page-size="@table.PageSize"></div>
+<div data-list-page-state hidden data-page-number="@Model.PageNumber" data-page-size="@Model.PageSize"></div>
 
 <div class="table-responsive table-frame">
     <table class="table table-hover align-middle mb-0" id="dashboardStatsTable">
@@ -86,13 +45,13 @@
             </tr>
         </thead>
         <tbody>
-            @if (table.Items.Count == 0)
+            @if (Model.Items.Count == 0)
             {
                 <tr><td colspan="14" class="text-center text-muted py-4">No records found.</td></tr>
             }
             else
             {
-                @foreach (var row in table.Items)
+                @foreach (var row in Model.Items)
                 {
                     if (row.RdCode != lastRdCode)
                     {
@@ -123,7 +82,7 @@
     </table>
 </div>
 
-@if (table.Items.Count > 0)
+@if (Model.Items.Count > 0)
 {
-    @await Html.PartialAsync("_Pagination", new PaginationViewModel { PageNumber = table.PageNumber, PageSize = table.PageSize, TotalCount = table.TotalCount, TotalPages = table.TotalPages, ActionName = "Results" })
+    @await Html.PartialAsync("_Pagination", new PaginationViewModel { PageNumber = Model.PageNumber, PageSize = Model.PageSize, TotalCount = Model.TotalCount, TotalPages = Model.TotalPages, ActionName = "Results" })
 }

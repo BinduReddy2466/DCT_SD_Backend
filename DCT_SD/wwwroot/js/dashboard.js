@@ -37,47 +37,53 @@
     }
 
     var card = document.getElementById('dashboardStatsCard');
+    // #dashboard-summary (Summary Cards/Record Type Charts/Top Registry Offices, _StatsSummary.cshtml)
+    // is currently commented out of Index.cshtml/_LiveRefresh.cshtml - summaryContainer is
+    // therefore expected to be null. Every summaryContainer-dependent block below is guarded
+    // accordingly, so the RD Code combobox, Search/Clear, pagination and automatic refresh of the
+    // results table all keep working exactly as before with no summary section present.
+    var summaryContainer = document.getElementById('dashboard-summary');
     var resultsContainer = document.getElementById('dashboard-results');
     var liveRefreshUrl = card ? card.getAttribute('data-dashboard-live-refresh-url') : null;
     if (!card || !resultsContainer || !liveRefreshUrl) return;
 
-    // STEP 15 (2026-12-17, Final Approved UI Layout and Conditional RD-specific Charts) - Record
-    // Type selector (Folder/Entry Record/Images) for the conditional Record Type Overview chart,
-    // which now lives INSIDE #dashboard-results (_RecordTypeChart.cshtml, rendered by
-    // _Results.cshtml only once a valid RD Code Search has been committed) rather than in its own
-    // separate #dashboard-summary container. The selected Record Type is tracked in this closure
-    // variable, NOT in the DOM, because every Search/Clear/pagination action (list-page.js) and
-    // every liveRefresh tick (below) replaces resultsContainer's entire innerHTML - anything
+    // STEP 15 (2026-12-17, Summary Cards and Charts) - Record Type selector (Folder/Entry
+    // Record/Images) for the two Record Type-specific charts in _StatsSummary.cshtml. The
+    // selected Record Type is tracked in this closure variable, NOT in the DOM, because
+    // liveRefresh (below) replaces summaryContainer's entire innerHTML on every tick - anything
     // stored only on the old DOM nodes (a class, a data attribute) would be destroyed along with
-    // them. A SINGLE delegated click listener is attached to resultsContainer itself (never
+    // them. A SINGLE delegated click listener is attached to summaryContainer itself (never
     // replaced - only its CHILDREN are swapped), so this never needs to be re-wired after a
     // refresh and can never accumulate duplicate listeners the way re-attaching one per button
     // on every tick would. applyRecordTypeSelection() re-applies the remembered selection to
-    // whatever panels/tabs currently exist in the DOM (none, when no RD is committed) - called
-    // once now (for the initial server-rendered markup) and again after every successful
-    // liveRefresh apply below, so a selected Record Type survives an automatic refresh instead of
-    // resetting to the server's own default (client requirement, section 10).
+    // whatever panels/tabs currently exist in the DOM - called once now (for the initial
+    // server-rendered markup) and again after every successful liveRefresh apply below, so a
+    // selected Record Type survives an automatic refresh instead of resetting to the server's
+    // own default (client requirement, section 10).
     var selectedRecordType = 'Folder';
 
     function applyRecordTypeSelection() {
-      var tabs = resultsContainer.querySelectorAll('[data-record-type-tab]');
+      if (!summaryContainer) return;
+      var tabs = summaryContainer.querySelectorAll('[data-record-type-tab]');
       for (var i = 0; i < tabs.length; i++) {
         var isActive = tabs[i].getAttribute('data-record-type-tab') === selectedRecordType;
         tabs[i].classList.toggle('is-active', isActive);
         tabs[i].setAttribute('aria-selected', isActive ? 'true' : 'false');
       }
-      var panels = resultsContainer.querySelectorAll('[data-record-type-panel]');
+      var panels = summaryContainer.querySelectorAll('[data-record-type-panel]');
       for (var j = 0; j < panels.length; j++) {
         panels[j].hidden = panels[j].getAttribute('data-record-type-panel') !== selectedRecordType;
       }
     }
 
-    resultsContainer.addEventListener('click', function (e) {
-      var tab = e.target.closest ? e.target.closest('[data-record-type-tab]') : null;
-      if (!tab) return;
-      selectedRecordType = tab.getAttribute('data-record-type-tab');
-      applyRecordTypeSelection();
-    });
+    if (summaryContainer) {
+      summaryContainer.addEventListener('click', function (e) {
+        var tab = e.target.closest ? e.target.closest('[data-record-type-tab]') : null;
+        if (!tab) return;
+        selectedRecordType = tab.getAttribute('data-record-type-tab');
+        applyRecordTypeSelection();
+      });
+    }
 
     // STEP 13 (2026-12-10 Dashboard review) - the initial server-rendered page load is itself a
     // response that may have been clamped/normalized (e.g. a stale bookmark's pageNumber, or an
@@ -91,7 +97,7 @@
     // (window.location.search) is NOT sufficient: it can cycle back to a PREVIOUS value (e.g. RD
     // 004 -> RD 005 -> RD 004), which would make an old, already-superseded response for the FIRST
     // RD 004 selection look "current" again by string comparison alone. Instead, track how many
-    // times the results container has actually been replaced (by list-page.js's own user-driven
+    // times EITHER live container has actually been replaced (by list-page.js's own user-driven
     // pagination/filter/page-size actions, OR by a previous liveRefresh tick) since a given
     // liveRefresh request started - if that count has moved at all by the time the response
     // arrives, something newer has already landed, so this response is unconditionally stale and
@@ -103,6 +109,7 @@
     var domGeneration = 0;
     if (window.MutationObserver) {
       var bumpGeneration = function () { domGeneration++; };
+      if (summaryContainer) new MutationObserver(bumpGeneration).observe(summaryContainer, { childList: true });
       new MutationObserver(bumpGeneration).observe(resultsContainer, { childList: true });
     }
 
@@ -116,16 +123,16 @@
     // our own stacking if one tick's request is still pending when the next interval fires.
     var refreshInFlight = false;
 
-    // STEP 12 verification round (2026-12-09), updated Final Approved UI Layout (2026-12-17) - a
-    // response is applied only when its single #dashboard-results fragment is present and
-    // well-formed (an unexpected/partial response must leave the currently displayed section
-    // untouched). Only one container remains since the Summary Cards/#dashboard-summary block was
-    // removed - the table, RD scope text and conditional chart now all live inside this one
-    // fragment (_Results.cshtml).
+    // STEP 12 verification round (2026-12-09) - a response is applied only when all EXPECTED
+    // fragments are present and well-formed (an unexpected/partial response must leave every
+    // currently displayed section untouched, never apply just one and silently skip the other).
+    // summaryFragment is optional: #dashboard-summary is currently commented out of the server
+    // views (see summaryContainer above), so a response legitimately never contains it.
     function extractFragments(html) {
       var parsed = new DOMParser().parseFromString(html, 'text/html');
+      var summaryFragment = parsed.getElementById('dashboard-summary');
       var resultsFragment = parsed.getElementById('dashboard-results');
-      return resultsFragment ? { resultsFragment: resultsFragment } : null;
+      return resultsFragment ? { summaryFragment: summaryFragment, resultsFragment: resultsFragment } : null;
     }
 
     // Re-fetches the SAME page/filter the user is currently looking at - list-page.js already
@@ -192,15 +199,17 @@
           if (resultsContainer.getAttribute('aria-busy') === 'true') return;
 
           var fragments = extractFragments(html);
-          if (!fragments) return; // invalid/unexpected response - preserve the section as-is
+          if (!fragments) return; // invalid/unexpected response - preserve both sections as-is
+          if (summaryContainer && fragments.summaryFragment) {
+            summaryContainer.innerHTML = fragments.summaryFragment.innerHTML;
+          }
           resultsContainer.innerHTML = fragments.resultsFragment.innerHTML;
 
-          // Re-apply the remembered Record Type selection to the freshly-rendered markup - this
-          // innerHTML assignment just destroyed whatever is-active/hidden state the old nodes
-          // had (when a chart was present), but selectedRecordType itself lives in this closure,
-          // not in the DOM, so it survived untouched (client requirement, section 10: a selected
-          // Record Type remains selected after automatic refresh). A no-op when no RD is
-          // committed (no tabs/panels present).
+          // Re-apply the remembered Record Type selection to the freshly-rendered summary markup
+          // - this innerHTML assignment just destroyed whatever is-active/hidden state the old
+          // nodes had, but selectedRecordType itself lives in this closure, not in the DOM, so it
+          // survived untouched (client requirement, section 10: a selected Record Type remains
+          // selected after automatic refresh).
           applyRecordTypeSelection();
 
           // STEP 13 (2026-12-10 Dashboard review) - reconcile the URL against this tick's actual
