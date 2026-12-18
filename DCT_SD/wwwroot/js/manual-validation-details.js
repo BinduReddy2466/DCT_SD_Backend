@@ -148,10 +148,13 @@
         var titleTypeEl = document.getElementById('mvTitleType_' + i);
         var seqEl = document.getElementById('mvTitleSeq_' + i);
 
-        // Persists a Title Sequence value to this Title Record row immediately (not just on the
-        // page's own Save) - used both by the single-match path below and by picking a candidate
-        // from the Repeating Title Number modal, since neither used to be written to the database
-        // until the user separately clicked Save.
+        // Applies a picked candidate from the Repeating Title Number modal (2026-12-18 defect
+        // fix: this - like the single-match retrieve path below - no longer persists to the
+        // database; the server call only validates recordId, see SelectTitleSequenceAsync).
+        // `snapshot` is deliberately NOT updated here - it's the dirty-check baseline (see
+        // isDirty() above), and the retrieved value must stay a genuine unsaved modification,
+        // indistinguishable from manually editing any other Title Record field, until the user's
+        // own page Save (doSave) resets `snapshot` for real.
         var persistSequence = function (sequence, onFailure) {
           var body = new URLSearchParams({ recordId: recordIdEl.value, sequence: sequence, __RequestVerificationToken: token });
           fetch('/ManualValidation/SelectTitleSequence', { method: 'POST', body: body, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
@@ -163,7 +166,6 @@
               if (!data) return; // session expired - already redirected above
               if (data.success) {
                 seqEl.value = sequence;
-                snapshot['mvTitleSeq_' + i] = sequence;
                 if (rtnModal) rtnModal.hide();
                 toast('Title Sequence retrieved successfully.', 'success');
               } else {
@@ -197,8 +199,9 @@
             .then(function (data) {
               if (!data) return; // session expired - already redirected above
               if (data.success) {
+                // snapshot deliberately NOT updated - see persistSequence's own comment above;
+                // the retrieved value stays an unsaved modification until the page's own Save.
                 seqEl.value = data.sequence;
-                snapshot['mvTitleSeq_' + i] = data.sequence;
                 toast('Title Sequence retrieved successfully.', 'success');
               } else if (data.ambiguous) {
                 seqEl.value = '';

@@ -201,8 +201,18 @@ public class ManualValidationService : IManualValidationService
 
     public async Task<PagedResult<ManualValidationRemarkDto>> GetRemarksHistoryAsync(int id, int pageNumber, int pageSize, CancellationToken cancellationToken = default)
     {
+        // 2026-12-18 defect fix - SaveAsync writes one RecordHistory row PER Entry Number group
+        // member (see its own comment), each keyed to THAT member's own RecordId: a change made
+        // to a sibling Title Record (any row other than the one whose id happens to be open) was
+        // previously invisible here, since this query only ever matched RecordId == id, making the
+        // panel wrongly show "No changes were made during manual validation." whenever only a
+        // sibling, not the opened record itself, actually changed. Matching every group member's
+        // RecordId (not just id) shows the group's full combined history regardless of which
+        // Title Record happens to be open.
+        var groupRecordIds = await GetEntryNumberGroupRecordIdsAsync(id, cancellationToken);
+
         var query = _context.RecordHistory.AsNoTracking()
-            .Where(r => r.TableName == RecordHistoryTables.ManualValidationRequests && r.RecordId == id);
+            .Where(r => r.TableName == RecordHistoryTables.ManualValidationRequests && r.RecordId.HasValue && groupRecordIds.Contains(r.RecordId.Value));
 
         pageNumber = pageNumber < 1 ? 1 : pageNumber;
         pageSize = pageSize is < 1 or > 100 ? 25 : pageSize;
@@ -284,6 +294,12 @@ public class ManualValidationService : IManualValidationService
         List<string> ChangesFor(int recordId) =>
             changeDescriptionsByRecordId.TryGetValue(recordId, out var list) ? list : changeDescriptionsByRecordId[recordId] = [];
 
+        // Change descriptions that apply to the WHOLE group at once (RD Code/Entry Number/Status
+        // below), as opposed to one specific Title Record - recorded exactly ONCE here, never once
+        // per group member (see the RD Code/Entry Number block below for why), and merged into the
+        // group's single combined Action History entry alongside each Title Record's own changes.
+        var commonChanges = new List<string>();
+
         // RD Code / RD Name / Entry Number are shown once in General Information, not per Title
         // Record, so an edit there applies to every row in the group. RdCode is overwritten
         // uniformly here, which keeps the group's RdCode half of the (RdCode, EntryNumberRange)
@@ -309,18 +325,22 @@ public class ManualValidationService : IManualValidationService
                 .Select(c => c.Name)
                 .FirstOrDefaultAsync(cancellationToken);
 
+        // Every group member shares the identical PRE-Save RdCode/EntryNumberRange (that's what
+        // makes them a group - see GetEntryNumberGroupAsync), so `record`'s own original value
+        // here is the same "before" every other row would also report - capturing it once (not
+        // once per row) is what lets the change description below be recorded exactly once too.
+        var originalRdCode = record.RdCode;
+        var originalEntryNumberRange = record.EntryNumberRange;
+
         foreach (var r in group)
         {
-            var originalRdCode = r.RdCode;
-            var originalEntryNumberRange = r.EntryNumberRange;
-
             r.RdCode = newRdCode;
             r.EntryNumberRange = newEntryNumberRange;
             r.RdName = newRdName;
-
-            AddFieldChange(ChangesFor(r.Id), "RD Code", originalRdCode, r.RdCode);
-            AddFieldChange(ChangesFor(r.Id), "Entry Number", originalEntryNumberRange, r.EntryNumberRange);
         }
+
+        AddFieldChange(commonChanges, "RD Code", originalRdCode, newRdCode);
+        AddFieldChange(commonChanges, "Entry Number", originalEntryNumberRange, newEntryNumberRange);
 
         // Required change: once a record flagged "Target RD Not Identified" (the status the
         // external fetch service assigns when it can't match a target RD) gets a real RD Code from
@@ -334,7 +354,7 @@ public class ManualValidationService : IManualValidationService
         {
             var originalStatus = record.Status;
             record.Status = ManualValidationStatus.IncompleteExtraction;
-            AddFieldChange(ChangesFor(record.Id), "Status", originalStatus.ToString(), record.Status.ToString());
+            AddFieldChange(commonChanges, "Status", originalStatus.ToString(), record.Status.ToString());
         }
 
         // Each Title Record targets exactly one underlying row by RecordId - never by position/
@@ -428,33 +448,40 @@ public class ManualValidationService : IManualValidationService
                 }
             }
 
-            // Built last, once every scalar and Supporting Document change has been recorded -
-            // never the old generic message when real changes exist, and never a fabricated
-            // change description when nothing actually changed. The opened record (`record`)
-            // always gets a RecordHistory row even with zero changes, matching the single-record
-            // behavior this replaces; a group sibling only gets one when something on that
-            // specific row actually changed, so Saving one Title Record doesn't spam history onto
-            // every other related row.
+            // Built last, once every scalar and Supporting Document change has been recorded.
+            // 2026-12-18 defect fix - a single Save action is a single Action History entry: this
+            // used to write one RecordHistory row PER group member, each keyed to that member's
+            // own RecordId and containing only THAT member's own changes, which
+            // GetRemarksHistoryAsync(id) - keyed to a single RecordId - could never show together.
+            // A change made only to a sibling Title Record (never the one whose id happened to be
+            // open) therefore looked like "No changes were made during manual validation." even
+            // though a real change had just been saved. Every change across the whole group -
+            // common fields first, then each Title Record's own changes in the SAME order
+            // "Title Record N" labels are assigned (ascending Id) - is combined into ONE remarks
+            // string instead, written under the OPENED record's own RecordId (`record.Id`) only,
+            // same as a single-Title-Record Save always has. GetRemarksHistoryAsync now also reads
+            // every group member's RecordId, so this one entry is visible regardless of which
+            // Title Record's Details page is open when it's viewed.
+            var combinedChanges = new List<string>(commonChanges);
             foreach (var r in group)
             {
-                var changes = changeDescriptionsByRecordId.TryGetValue(r.Id, out var list) ? list : [];
-                if (r.Id != record.Id && changes.Count == 0 && !touchedRecordIds.Contains(r.Id))
+                if (changeDescriptionsByRecordId.TryGetValue(r.Id, out var list))
                 {
-                    continue;
+                    combinedChanges.AddRange(list);
                 }
-
-                _context.RecordHistory.Add(new RecordHistory
-                {
-                    TableName = RecordHistoryTables.ManualValidationRequests,
-                    RecordId = r.Id,
-                    RefNo = r.RequestNumber,
-                    Action = RemarkAction.Saved.ToString(),
-                    Remarks = BuildChangeRemarks(changes),
-                    ByUserId = _currentUserService.UserId,
-                    ByUsername = displayName ?? "system",
-                    CreatedAt = DateTime.UtcNow,
-                });
             }
+
+            _context.RecordHistory.Add(new RecordHistory
+            {
+                TableName = RecordHistoryTables.ManualValidationRequests,
+                RecordId = record.Id,
+                RefNo = record.RequestNumber,
+                Action = RemarkAction.Saved.ToString(),
+                Remarks = BuildChangeRemarks(combinedChanges),
+                ByUserId = _currentUserService.UserId,
+                ByUsername = displayName ?? "system",
+                CreatedAt = DateTime.UtcNow,
+            });
 
             await _context.SaveChangesAsync(cancellationToken);
         }
@@ -1730,11 +1757,16 @@ public class ManualValidationService : IManualValidationService
     //      picking one arbitrarily.
     // Calls the external GetTitleSequence API (PHILARIS-RD - the same external system as SD Auto
     // Conversion, see ISdAutoConversionClient) instead of matching against local CodeLookups
-    // data. A single match is persisted immediately to the Title Record row identified by
-    // request.RecordId, so the retrieved value survives even if the user never clicks this
-    // page's own Save button afterward (explicit instruction, 2026-11-12). More than one match is
-    // a genuine "Repeating Title Number" - every candidate is returned, not yet persisted, for the
-    // user to pick from via SelectTitleSequenceAsync.
+    // data. 2026-12-18 defect fix: a single match is now only RETURNED to the caller, never
+    // persisted here - it must stay an unsaved modification (same as any other Title Record
+    // field edit) until the user's own page Save, so a retrieval the user never saves doesn't
+    // silently survive a Close/Back/refresh. (Superseded: this used to persist a single match
+    // immediately via PersistTitleSequenceAsync, per an explicit 2026-11-12 instruction that is
+    // now reversed.) request.RecordId is still validated against an active record (same
+    // NotFoundException contract as before), just without writing to it. More than one match is
+    // a genuine "Repeating Title Number" - every candidate is returned, not persisted, for the
+    // user to pick from via SelectTitleSequenceAsync, which likewise now only validates and never
+    // persists.
     public async Task<TitleSequenceDto> RetrieveTitleSequenceAsync(RetrieveTitleSequenceRequestDto request, CancellationToken cancellationToken = default)
     {
         var rdCode = request.RdCode.Trim();
@@ -1766,7 +1798,10 @@ public class ManualValidationService : IManualValidationService
         if (result.Results.Count == 1)
         {
             var sequence = result.Results[0].TitleSeq.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            await PersistTitleSequenceAsync(request.RecordId, sequence, cancellationToken);
+            // Validate request.RecordId still belongs to an active record (same NotFoundException
+            // contract this call always had), but no longer write to it - see this method's own
+            // doc comment above.
+            await GetActiveRecordAsync(request.RecordId, cancellationToken);
             return new TitleSequenceDto { Sequence = sequence };
         }
 
@@ -1784,14 +1819,16 @@ public class ManualValidationService : IManualValidationService
         };
     }
 
-    public Task SelectTitleSequenceAsync(int recordId, string sequence, CancellationToken cancellationToken = default) =>
-        PersistTitleSequenceAsync(recordId, sequence, cancellationToken);
-
-    private async Task PersistTitleSequenceAsync(int recordId, string sequence, CancellationToken cancellationToken)
+    // Selecting a candidate from the "Repeating Title Number" picker is still part of Retrieve
+    // Title Sequence, not a Save (2026-12-18 defect fix - see RetrieveTitleSequenceAsync's own
+    // doc comment) - this must only validate recordId against an active record (same
+    // NotFoundException contract as before, so a stale/missing RecordId still surfaces the same
+    // error), never persist sequence itself. The caller (manual-validation-details.js) already
+    // knows the exact value it asked the user to pick and keeps it as an unsaved modification
+    // client-side until the page's own Save.
+    public async Task SelectTitleSequenceAsync(int recordId, string sequence, CancellationToken cancellationToken = default)
     {
-        var record = await GetActiveRecordAsync(recordId, cancellationToken);
-        record.TitleSequence = sequence;
-        await _context.SaveChangesAsync(cancellationToken);
+        await GetActiveRecordAsync(recordId, cancellationToken);
     }
 
     private async Task<ManualValidationRequest> GetActiveRecordAsync(int id, CancellationToken cancellationToken) =>
@@ -1852,6 +1889,39 @@ public class ManualValidationService : IManualValidationService
         }
 
         return group;
+    }
+
+    // GetRemarksHistoryAsync's own group lookup - mirrors GetEntryNumberGroupAsync's exact
+    // grouping key and exclusions (RdCode + EntryNumberRange, excluding an already-migrated/
+    // ReadyForMigration sibling - see that method's own comment), but reads only Id/RdCode/
+    // EntryNumberRange with AsNoTracking: GetEntryNumberGroupAsync itself returns full TRACKED
+    // entities deliberately, for SaveAsync/MarkReadyForMigrationAsync to mutate, which this
+    // read-only history lookup must never attach to the context as a side effect.
+    private async Task<List<int>> GetEntryNumberGroupRecordIdsAsync(int id, CancellationToken cancellationToken)
+    {
+        var primary = await _context.ManualValidationRequests.AsNoTracking()
+            .Where(r => r.Id == id)
+            .Select(r => new { r.RdCode, r.EntryNumberRange })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (primary == null || string.IsNullOrWhiteSpace(primary.RdCode) || string.IsNullOrWhiteSpace(primary.EntryNumberRange))
+        {
+            return [id];
+        }
+
+        var ids = await _context.ManualValidationRequests.AsNoTracking()
+            .Where(r => r.MigratedAt == null
+                && r.Status != ManualValidationStatus.ReadyForMigration
+                && r.RdCode == primary.RdCode && r.EntryNumberRange == primary.EntryNumberRange)
+            .Select(r => r.Id)
+            .ToListAsync(cancellationToken);
+
+        if (!ids.Contains(id))
+        {
+            ids.Add(id);
+        }
+
+        return ids;
     }
 
     private void EnsureNotLockedByAnotherUser(ManualValidationRequest record)
