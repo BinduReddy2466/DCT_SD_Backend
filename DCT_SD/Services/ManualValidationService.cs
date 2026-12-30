@@ -9,7 +9,9 @@ using DCT_SD.Models.Dtos.ManualValidation;
 using DCT_SD.Models.Dtos.SdAutoConversion;
 using DCT_SD.Models.Entities;
 using DCT_SD.Models.Enums;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace DCT_SD.Services;
 
@@ -29,7 +31,20 @@ public class ManualValidationService : IManualValidationService
     private readonly IMigrationService _migrationService;
     private readonly ILogger<ManualValidationService> _logger;
 
-    public ManualValidationService(ApplicationDbContext context, ICurrentUserService currentUserService, IRdFetchApiClient rdFetchApiClient, ISdAutoConversionClient sdAutoConversionClient, IMigrationService migrationService, ILogger<ManualValidationService> logger)
+    // STEP 3A (2026-12-22, Correct Logical Title Sequence Retrieval and Save Behaviour) - reuses
+    // ASP.NET Core's own Data Protection infrastructure (already configured in Program.cs, keys
+    // persisted to disk - the same mechanism antiforgery tokens use) instead of inventing new
+    // signing/storage infrastructure, per the explicit instruction to investigate reusing existing
+    // mechanisms first. See ProtectRetrievalContext/UnprotectRetrievalContext below.
+    private readonly ITimeLimitedDataProtector _titleSequenceRetrievalProtector;
+
+    // STEP 11B (2026-12-22, Server-Protected Whole-Group Editing Snapshot) - its own, separate
+    // Data Protection purpose from _titleSequenceRetrievalProtector above, so the two kinds of
+    // token can never be cross-accepted by each other's validation (see
+    // ValidateWholeGroupEditingSnapshotAsync's own comment and this step's S11B-19).
+    private readonly ITimeLimitedDataProtector _editingSnapshotProtector;
+
+    public ManualValidationService(ApplicationDbContext context, ICurrentUserService currentUserService, IRdFetchApiClient rdFetchApiClient, ISdAutoConversionClient sdAutoConversionClient, IMigrationService migrationService, ILogger<ManualValidationService> logger, IDataProtectionProvider dataProtectionProvider)
     {
         _context = context;
         _currentUserService = currentUserService;
@@ -37,6 +52,12 @@ public class ManualValidationService : IManualValidationService
         _sdAutoConversionClient = sdAutoConversionClient;
         _migrationService = migrationService;
         _logger = logger;
+        _titleSequenceRetrievalProtector = dataProtectionProvider
+            .CreateProtector("DCT_SD.ManualValidation.LogicalTitleRecordTitleSequenceRetrieval.v1")
+            .ToTimeLimitedDataProtector();
+        _editingSnapshotProtector = dataProtectionProvider
+            .CreateProtector("DCT_SD.ManualValidation.WholeGroupEditingSnapshot.v1")
+            .ToTimeLimitedDataProtector();
     }
 
     private IQueryable<ManualValidationRequest> BuildSearchQuery(ManualValidationSearchRequestDto request, bool excludeReadyForMigration = false)
@@ -161,7 +182,7 @@ public class ManualValidationService : IManualValidationService
         // human review queue (bounded, not a bulk data table), so this trades a small, predictable
         // amount of extra memory for grouping logic that's simple to read and audit - the same
         // pragmatic in-memory-filter approach already used elsewhere in this service (see
-        // RetrieveTitleSequenceAsync).
+        // RetrieveTitleSequenceForLogicalTitleRecordAsync).
         var matchingRecords = await BuildSearchQuery(request, excludeReadyForMigration).ToListAsync(cancellationToken);
         var groups = GroupMatchingRecords(matchingRecords);
 
@@ -273,232 +294,19 @@ public class ManualValidationService : IManualValidationService
         await _context.SaveChangesAsync(cancellationToken);
 
         var group = await GetEntryNumberGroupAsync(record, cancellationToken);
-        return MapToDetail(record, group);
-    }
+        var detail = MapToDetail(record, group);
 
-    public async Task<ManualValidationDetailDto> SaveAsync(int id, SaveManualValidationRequestDto request, CancellationToken cancellationToken = default)
-    {
-        var record = await GetActiveRecordAsync(id, cancellationToken);
-        EnsureNotLockedByAnotherUser(record);
+        // STEP 11D (2026-12-23) - the consolidated logical view and the protected editing snapshot
+        // are both built from this SAME already-materialized `group`/`record` MapToDetail itself
+        // just used, not a separate later query - guarantees TitleRecords, LogicalTitleRecords,
+        // Documents and the snapshot's own protected membership all describe the exact same group
+        // state (Section 3's "must originate from the same consistent group state" requirement).
+        detail.LogicalTitleRecords = BuildLogicalTitleRecords(group);
+        var snapshot = MintEditingSnapshot(record, group);
+        detail.EditingSnapshotToken = snapshot.Token;
+        detail.EditingSnapshotExpiresAtUtc = snapshot.ExpiresAtUtc;
 
-        // Every row sharing this record's RdCode + EntryNumberRange - the Level-1 Entry Number
-        // group (see GetEntryNumberGroupAsync), spanning every processing instance/folder, not
-        // just this record's own. Locking stays scoped to `record` alone
-        // (EnsureNotLockedByAnotherUser above only checked that one row); group siblings are
-        // written here regardless of their own lock state, same as today's single-record Save
-        // never checked a second row's lock.
-        var group = await GetEntryNumberGroupAsync(record, cancellationToken);
-        var groupIds = group.Select(r => r.Id).ToHashSet();
-
-        var changeDescriptionsByRecordId = new Dictionary<int, List<string>>();
-        List<string> ChangesFor(int recordId) =>
-            changeDescriptionsByRecordId.TryGetValue(recordId, out var list) ? list : changeDescriptionsByRecordId[recordId] = [];
-
-        // Change descriptions that apply to the WHOLE group at once (RD Code/Entry Number/Status
-        // below), as opposed to one specific Title Record - recorded exactly ONCE here, never once
-        // per group member (see the RD Code/Entry Number block below for why), and merged into the
-        // group's single combined Action History entry alongside each Title Record's own changes.
-        var commonChanges = new List<string>();
-
-        // RD Code / RD Name / Entry Number are shown once in General Information, not per Title
-        // Record, so an edit there applies to every row in the group. RdCode is overwritten
-        // uniformly here, which keeps the group's RdCode half of the (RdCode, EntryNumberRange)
-        // key consistent.
-        //
-        // The "Entry Number" field (posted as request.EntryNumbersCsv - the form/DTO property
-        // name is unchanged to avoid an unrelated rename across the view/JS) is now written into
-        // EntryNumberRange, not EntryNumbersCsv (2026-11-03, per client request: the Details page
-        // displays and edits EntryNumberRange directly, since that's the same field the grouping
-        // itself uses - editing "Entry Number" now directly changes which group a record belongs
-        // to, instead of changing a separate display-only field that never affected grouping).
-        // EntryNumberRange is NOT NULL in the database, so a cleared field is written as "" (an
-        // empty string still satisfies "blank/whitespace means independent" in GetGroupRecordsAsync/
-        // GroupMatchingRecords), never null. EntryNumbersCsv itself is no longer written by this
-        // Save - it keeps whatever value it already had (set only at record-creation time by the
-        // external extraction pipeline).
-        var newRdCode = request.RdCode?.Trim();
-        var newEntryNumberRange = request.EntryNumbersCsv?.Trim() ?? string.Empty;
-        var newRdName = string.IsNullOrWhiteSpace(newRdCode)
-            ? null
-            : await _context.CodeLookups.AsNoTracking()
-                .Where(c => c.LookupType == CodeLookupTypes.RegistryOffice && c.Code == newRdCode)
-                .Select(c => c.Name)
-                .FirstOrDefaultAsync(cancellationToken);
-
-        // Every group member shares the identical PRE-Save RdCode/EntryNumberRange (that's what
-        // makes them a group - see GetEntryNumberGroupAsync), so `record`'s own original value
-        // here is the same "before" every other row would also report - capturing it once (not
-        // once per row) is what lets the change description below be recorded exactly once too.
-        var originalRdCode = record.RdCode;
-        var originalEntryNumberRange = record.EntryNumberRange;
-
-        foreach (var r in group)
-        {
-            r.RdCode = newRdCode;
-            r.EntryNumberRange = newEntryNumberRange;
-            r.RdName = newRdName;
-        }
-
-        AddFieldChange(commonChanges, "RD Code", originalRdCode, newRdCode);
-        AddFieldChange(commonChanges, "Entry Number", originalEntryNumberRange, newEntryNumberRange);
-
-        // Required change: once a record flagged "Target RD Not Identified" (the status the
-        // external fetch service assigns when it can't match a target RD) gets a real RD Code from
-        // this Save, it no longer belongs in that status - move it to "Incomplete Extraction"
-        // instead, since the rest of its data may still be incomplete. Scoped to `record` alone,
-        // never other rows in `group`. Set on the tracked entity here (not via a separate
-        // SaveChangesAsync), so it commits atomically with everything else below - if this Save
-        // throws before the SaveChangesAsync call further down, nothing is persisted, including
-        // this, matching "if saving fails, do not update the status."
-        if (record.Status == ManualValidationStatus.TargetRdNotIdentified && !string.IsNullOrWhiteSpace(newRdCode))
-        {
-            var originalStatus = record.Status;
-            record.Status = ManualValidationStatus.IncompleteExtraction;
-            AddFieldChange(commonChanges, "Status", originalStatus.ToString(), record.Status.ToString());
-        }
-
-        // Each Title Record targets exactly one underlying row by RecordId - never by position/
-        // order - and only a RecordId that is actually a member of this group is honored, so a
-        // stale or tampered payload can never write Title Record fields to an unrelated record.
-        var titleRecordLabelByRecordId = group
-            .Select((r, index) => (r.Id, Label: $"Title Record {index + 1}"))
-            .ToDictionary(x => x.Id, x => x.Label);
-
-        foreach (var item in request.TitleRecords)
-        {
-            if (!groupIds.Contains(item.RecordId))
-            {
-                continue;
-            }
-
-            var r = group.First(x => x.Id == item.RecordId);
-            var label = titleRecordLabelByRecordId[r.Id];
-
-            var originalTitle = r.Title;
-            var originalTitleType = r.TitleType;
-            var originalPlan = r.Plan;
-            var originalBlock = r.Block;
-            var originalLot = r.Lot;
-            var originalTitleSequence = r.TitleSequence;
-
-            r.Title = item.Title?.Trim();
-            r.TitleType = Enum.TryParse<TitleType>(item.TitleType, true, out var titleType) ? titleType : null;
-            r.Plan = item.Plan?.Trim();
-            r.Block = item.Block?.Trim();
-            r.Lot = item.Lot?.Trim();
-            r.TitleSequence = item.TitleSequence?.Trim();
-
-            var changes = ChangesFor(r.Id);
-            AddFieldChange(changes, $"{label} - Title Number", originalTitle, r.Title);
-            AddFieldChange(changes, $"{label} - Title Type", originalTitleType?.ToString(), r.TitleType?.ToString());
-            AddFieldChange(changes, $"{label} - Plan Number", originalPlan, r.Plan);
-            AddFieldChange(changes, $"{label} - Block Number", originalBlock, r.Block);
-            AddFieldChange(changes, $"{label} - Lot Number", originalLot, r.Lot);
-            AddFieldChange(changes, $"{label} - Title Sequence", originalTitleSequence, r.TitleSequence);
-        }
-
-        var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
-        foreach (var r in group)
-        {
-            r.MissingFieldsCsv = string.Join(',', ComputeMissingFields(r));
-            r.UpdatedByUserId = _currentUserService.UserId;
-            r.UpdatedByUsername = displayName;
-            r.UpdatedAt = DateTime.UtcNow;
-        }
-
-        // Others -> real Document Type correction(s): the physical file(s) are renamed (never the
-        // containing folder) and DocumentsJson updated only here, as part of Save itself - never
-        // when a dropdown selection changes. renamesToRollBack is populated as each rename
-        // actually happens (not just returned at the end) and this whole block - including
-        // ApplyDocumentTypeChanges itself, not only the SaveChangesAsync call after it - is
-        // covered by the catch below, so a rename that fails partway through a multi-change Save
-        // still correctly undoes whichever earlier renames in this same Save already succeeded,
-        // and if the database save then fails for some other reason every rename applied in this
-        // Save is undone too - the file(s), DocumentsJson, and imagePath(s) stay consistent either way.
-        var renamesToRollBack = new List<(string NewPath, string OriginalPath)>();
-        var touchedRecordIds = new HashSet<int>();
-        try
-        {
-            // Computed once, shared by both ApplyDocumentTypeChanges and ApplyDocumentRenames
-            // below (see the comment on ApplyDocumentTypeChanges for why) - both resolve their
-            // own change.Index against this SAME pre-Save snapshot.
-            var combined = BuildCombinedDocuments(group);
-
-            if (!string.IsNullOrWhiteSpace(request.DocumentChangesJson))
-            {
-                var documentChanges = (JsonSerializer.Deserialize<List<DocumentChangeItemDto>>(request.DocumentChangesJson, JsonOptions) ?? [])
-                    .Where(c => c.Index > 0 && !string.IsNullOrWhiteSpace(c.Code) && !string.IsNullOrWhiteSpace(c.Name))
-                    .ToList();
-
-                if (documentChanges.Count > 0)
-                {
-                    ApplyDocumentTypeChanges(record, group, combined, documentChanges, renamesToRollBack, changeDescriptionsByRecordId, touchedRecordIds);
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.DocumentRenamesJson))
-            {
-                var documentRenames = (JsonSerializer.Deserialize<List<DocumentRenameItemDto>>(request.DocumentRenamesJson, JsonOptions) ?? [])
-                    .Where(c => c.Index > 0 && !string.IsNullOrWhiteSpace(c.FileName))
-                    .ToList();
-
-                if (documentRenames.Count > 0)
-                {
-                    ApplyDocumentRenames(group, combined, documentRenames, changeDescriptionsByRecordId, touchedRecordIds);
-                }
-            }
-
-            // Built last, once every scalar and Supporting Document change has been recorded.
-            // 2026-12-18 defect fix - a single Save action is a single Action History entry: this
-            // used to write one RecordHistory row PER group member, each keyed to that member's
-            // own RecordId and containing only THAT member's own changes, which
-            // GetRemarksHistoryAsync(id) - keyed to a single RecordId - could never show together.
-            // A change made only to a sibling Title Record (never the one whose id happened to be
-            // open) therefore looked like "No changes were made during manual validation." even
-            // though a real change had just been saved. Every change across the whole group -
-            // common fields first, then each Title Record's own changes in the SAME order
-            // "Title Record N" labels are assigned (ascending Id) - is combined into ONE remarks
-            // string instead, written under the OPENED record's own RecordId (`record.Id`) only,
-            // same as a single-Title-Record Save always has. GetRemarksHistoryAsync now also reads
-            // every group member's RecordId, so this one entry is visible regardless of which
-            // Title Record's Details page is open when it's viewed.
-            var combinedChanges = new List<string>(commonChanges);
-            foreach (var r in group)
-            {
-                if (changeDescriptionsByRecordId.TryGetValue(r.Id, out var list))
-                {
-                    combinedChanges.AddRange(list);
-                }
-            }
-
-            _context.RecordHistory.Add(new RecordHistory
-            {
-                TableName = RecordHistoryTables.ManualValidationRequests,
-                RecordId = record.Id,
-                RefNo = record.RequestNumber,
-                Action = RemarkAction.Saved.ToString(),
-                Remarks = BuildChangeRemarks(combinedChanges),
-                ByUserId = _currentUserService.UserId,
-                ByUsername = displayName ?? "system",
-                CreatedAt = DateTime.UtcNow,
-            });
-
-            await _context.SaveChangesAsync(cancellationToken);
-        }
-        catch
-        {
-            foreach (var rollback in renamesToRollBack)
-            {
-                if (System.IO.File.Exists(rollback.NewPath))
-                {
-                    System.IO.File.Move(rollback.NewPath, rollback.OriginalPath);
-                }
-            }
-
-            throw;
-        }
-
-        return MapToDetail(record, group);
+        return detail;
     }
 
     // Appends "<label>: Previous = '<before>', Current = '<after>'" to `changes` - but only when
@@ -1072,34 +880,160 @@ public class ManualValidationService : IManualValidationService
     // per combination. Combination creation itself stays idempotent/incremental (safe to call
     // again) so this single method serves both the very first call (nothing exists yet) and every
     // later one (some/all combinations already exist, e.g. a retry after a partial failure).
-    public async Task<ReadyForMigrationBatch?> MarkReadyForMigrationAsync(int id, CancellationToken cancellationToken = default)
+    // STEP 11F (2026-12-23, Ready for Migration Integration and Confirmed Group Protection) -
+    // `editingSnapshotToken` is the protected whole-group editing snapshot the caller received back
+    // from its own most recent successful SaveManualValidationUnifiedAsync call (never a stale,
+    // pre-Save one - the JS only ever sends the freshly-refreshed token doSave() just stored). This
+    // is the "server-issued migration confirmation context" Section 3 requires: it independently
+    // re-proves authenticated user, anchor record, RD Code, EntryNumberRange, complete eligible
+    // physical membership, and supporting-document identity/state - a fresh DB group query alone
+    // (what this method used to rely on exclusively) cannot prove "this is the exact group the user
+    // reviewed and just saved," only "this is whatever group currently matches this RdCode/
+    // EntryNumberRange." A new AI submission landing after the Save but before this call changes
+    // live membership, so ValidateWholeGroupEditingSnapshotAsync's GroupMembershipChanged check
+    // rejects it below - the batch is never silently built around an unreviewed record.
+    public async Task<ReadyForMigrationBatch?> MarkReadyForMigrationAsync(int id, string editingSnapshotToken, CancellationToken cancellationToken = default)
     {
-        var record = await GetActiveRecordAsync(id, cancellationToken);
-        EnsureNotLockedByAnotherUser(record);
+        var anchor = await GetActiveRecordAsync(id, cancellationToken);
+        EnsureNotLockedByAnotherUser(anchor);
 
-        // Locking stays scoped to `record` alone, same precedent as SaveAsync's own group handling
-        // above - group siblings are read regardless of their own lock state.
-        var group = await GetEntryNumberGroupAsync(record, cancellationToken);
+        var snapshot = await ValidateWholeGroupEditingSnapshotAsync(id, editingSnapshotToken, cancellationToken);
+        EnsureEditingSnapshotValid(snapshot);
 
-        // Same mandatory-fields gate the old Migrate action used, now applied to every member of
-        // the group up front (fail the whole click before changing anything if any sibling isn't
-        // fully validated yet) - a half-migrated group would be worse than rejecting the click.
-        foreach (var sibling in group)
+        // Section 4 - reuses the exact SQL Server group-protection strategy Step 11C.1 introduced
+        // for SaveManualValidationUnifiedAsync: a full-predicate COUNT_BIG(*) WITH (UPDLOCK,
+        // HOLDLOCK) lock scoped to the snapshot's OWN protected (RdCode, EntryNumberRange) identity
+        // (or the anchor's own Id for a still-blank-identity group), ChangeTracker.Clear() to force a
+        // genuinely fresh post-lock read, then a SECOND snapshot re-validation to close the window
+        // between this method's first validation above and the lock actually being held. The
+        // transaction is committed (or rolled back) before this method returns - never held open
+        // across the external Title Sequence/migration API calls or background processing that
+        // ProcessReadyForMigrationBatchAsync performs afterward, per Section 4's explicit
+        // instruction. No SQL Server instance was available in this environment to verify the real
+        // lock-contention behaviour end-to-end; under EF Core InMemory/SQLite this whole block is a
+        // no-op by design, same caveat as SaveManualValidationUnifiedAsync's own locking.
+        IDbContextTransaction? transaction = null;
+        var committed = false;
+        ReadyForMigrationBatch? resultBatch;
+
+        try
         {
-            if (ComputeMissingFields(sibling).Length > 0)
+            if (_context.Database.IsSqlServer())
             {
-                throw new BusinessValidationException("Please complete all mandatory fields before marking this record as Ready for Migration.");
+                transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+
+                var readyForMigrationDisplay = StatusDisplay.ManualValidationStatusToDisplay(ManualValidationStatus.ReadyForMigration.ToString());
+                var rdCode = snapshot.RdCode ?? string.Empty;
+                var entryNumberRange = snapshot.EntryNumberRange ?? string.Empty;
+
+                if (string.IsNullOrWhiteSpace(rdCode) || string.IsNullOrWhiteSpace(entryNumberRange))
+                {
+                    await _context.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT COUNT_BIG(*) FROM ManualValidationRequests WITH (UPDLOCK, HOLDLOCK) WHERE Id = {id}",
+                        cancellationToken);
+                }
+                else
+                {
+                    await _context.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT COUNT_BIG(*) FROM ManualValidationRequests WITH (UPDLOCK, HOLDLOCK) WHERE MigratedAt IS NULL AND Status <> {readyForMigrationDisplay} AND RdCode = {rdCode} AND EntryNumberRange = {entryNumberRange}",
+                        cancellationToken);
+                }
+
+                _context.ChangeTracker.Clear();
+                anchor = await GetActiveRecordAsync(id, cancellationToken);
+                EnsureNotLockedByAnotherUser(anchor);
+
+                snapshot = await ValidateWholeGroupEditingSnapshotAsync(id, editingSnapshotToken, cancellationToken);
+                EnsureEditingSnapshotValid(snapshot);
+            }
+
+            var group = await GetEntryNumberGroupAsync(anchor, cancellationToken);
+
+            // Section 3 - "relevant saved Title identities and Title Sequences" / "relevant General
+            // Information and supporting document state": ValidateWholeGroupEditingSnapshotAsync
+            // above already re-proves membership and the document set/state match the snapshot
+            // baseline; this is the one check it deliberately leaves to its callers (see its own
+            // comment) - per-member Title/TitleType/Plan/Block/Lot/TitleSequence scalar drift since
+            // the snapshot was minted. Since the snapshot is always the FRESHLY-refreshed one
+            // SaveManualValidationUnifiedAsync just returned, its baseline already equals exactly
+            // what was committed - a mismatch here means some OTHER change landed in the gap between
+            // that Save and this click (S11F-19), which must also be rejected and refreshed, not
+            // silently migrated.
+            foreach (var member in group)
+            {
+                if (!snapshot.OriginalMemberValuesByRecordId.TryGetValue(member.Id, out var baseline)
+                    || !string.Equals(baseline.Title ?? string.Empty, member.Title ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(baseline.TitleType ?? string.Empty, member.TitleType?.ToString() ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(baseline.Plan ?? string.Empty, member.Plan ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(baseline.Block ?? string.Empty, member.Block ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(baseline.Lot ?? string.Empty, member.Lot ?? string.Empty, StringComparison.Ordinal)
+                    || !string.Equals(baseline.TitleSequence ?? string.Empty, member.TitleSequence ?? string.Empty, StringComparison.Ordinal))
+                {
+                    throw new ConflictException("The Title information for this Entry Number group has changed since you saved. Please refresh and try again.");
+                }
+            }
+
+            // Section 6 - precise, per-logical-Title-Record missing-field gate (reuses the Step 6
+            // helper verbatim - see BuildLogicalMissingFieldsResults's own comment), replacing the
+            // old group-wide, no-detail message this gate used to raise. Still fails the whole click
+            // before changing anything, exactly as before - a half-migrated group would be worse
+            // than rejecting the click.
+            var currentLogicalRecords = BuildLogicalTitleRecords(group);
+            var missingResults = BuildLogicalMissingFieldsResults(group, currentLogicalRecords);
+            if (missingResults.Count > 0)
+            {
+                throw new BusinessValidationException(missingResults[0].Message);
             }
 
             // Client requirement, 2026-12-05: block the whole click if any sibling still has a
             // supporting document classified "Others" - same "fail before changing anything" gate
-            // as the mandatory-fields check above.
-            if (HasUnclassifiedDocument(sibling))
+            // as the mandatory-fields check above. Unchanged by Step 11F.
+            foreach (var sibling in group)
             {
-                throw new BusinessValidationException("Please select a valid document type for all supporting documents classified as \"Others\" before proceeding.");
+                if (HasUnclassifiedDocument(sibling))
+                {
+                    throw new BusinessValidationException("Please select a valid document type for all supporting documents classified as \"Others\" before proceeding.");
+                }
+            }
+
+            resultBatch = await BuildReadyForMigrationBatchAsync(group, cancellationToken);
+
+            if (transaction != null)
+            {
+                await transaction.CommitAsync(cancellationToken);
+            }
+
+            committed = true;
+        }
+        catch
+        {
+            _context.ChangeTracker.Clear();
+
+            if (transaction != null && !committed)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+            }
+
+            throw;
+        }
+        finally
+        {
+            if (transaction != null)
+            {
+                await transaction.DisposeAsync();
             }
         }
 
+        return resultBatch;
+    }
+
+    // STEP 11F (2026-12-23) - the original body of MarkReadyForMigrationAsync from this point on,
+    // extracted unchanged so the method above can commit its protection transaction around exactly
+    // this logic without an early `return null`/`return batch` escaping before that commit. No
+    // business behavior changed: same per-combination existing-check, same byRangeValue grouping,
+    // same in-place "nothing missing, just flip Status" safety net.
+    private async Task<ReadyForMigrationBatch?> BuildReadyForMigrationBatchAsync(List<ManualValidationRequest> group, CancellationToken cancellationToken)
+    {
         // Added 2026-12-01 (automated migration of successfully extracted OCR records): if
         // OcrAutoMigrationHostedService has already claimed (Processing) or finished
         // (Completed) any sibling's originating OcrExtractionRecord, refuse the whole click -
@@ -1144,11 +1078,17 @@ public class ManualValidationService : IManualValidationService
         // being merged into/hidden behind another submission's row.
         var migrationBatchId = Guid.NewGuid();
 
+        // STEP 11G.1 (2026-12-23) - moved here from ProcessReadyForMigrationBatchAsync, now that
+        // persistence itself happens in this method instead of in the background.
+        var documentTypeLookup = await _context.CodeLookups.AsNoTracking()
+            .Where(c => c.LookupType == CodeLookupTypes.DocumentType)
+            .ToDictionaryAsync(c => c.Code, c => c.Id, cancellationToken);
+
         // Grouped by rangeValue up front (redesigned 2026-12-06, finalized requirements:
-        // "Independent and Sequential Processing") - no DB writes happen here at all; this is a
-        // pure in-memory snapshot of what's still missing, handed to the background orchestrator
-        // (ProcessReadyForMigrationBatchAsync) which prepares and submits each rangeValue on its
-        // own, sequentially, only after which it decides whether to flip each sibling's Status.
+        // "Independent and Sequential Processing") - still a pure in-memory snapshot of what's
+        // still missing at this point; persisted immediately below, synchronously, before this
+        // method (and MarkReadyForMigrationAsync's own lock) returns - see that method's own STEP
+        // 11G.1 comment.
         var byRangeValue = new Dictionary<string, List<TitleSubmission>>();
 
         foreach (var sibling in group)
@@ -1230,85 +1170,101 @@ public class ManualValidationService : IManualValidationService
             return null;
         }
 
-        var batches = byRangeValue.Select(kv => new ReadyForMigrationRangeValueBatch(kv.Key, kv.Value)).ToList();
-        var siblingIds = group.Select(g => g.Id).ToList();
-
-        return new ReadyForMigrationBatch(migrationBatchId, _currentUserService.UserId, displayName, batches, siblingIds);
-    }
-
-    public async Task ProcessReadyForMigrationBatchAsync(ReadyForMigrationBatch batch, CancellationToken cancellationToken = default)
-    {
-        // Pre-resolved once (not per rangeValue/title/document) - used below to populate each new
-        // MigrationDocument's CodeLookupId immediately, same shape as
-        // MigrationService.GetDocumentTypeLookupAsync.
-        var documentTypeLookup = await _context.CodeLookups.AsNoTracking()
-            .Where(c => c.LookupType == CodeLookupTypes.DocumentType)
-            .ToDictionaryAsync(c => c.Code, c => c.Id, cancellationToken);
-
-        foreach (var rangeBatch in batch.Batches)
+        // STEP 11G.1 (2026-12-23, Durable Ready for Migration claim) - persist every still-missing
+        // combination's MigrationRecord/Titles/Documents graph NOW, synchronously, inside
+        // MarkReadyForMigrationAsync's own SQL Server lock (and its ambient transaction) - this IS
+        // the durable claim Step 11G Section 3 found missing: the existing UK_MigrationRecordTitles_01
+        // unique index makes a second concurrent attempt for the same combination fail HERE, not
+        // later in a background work item that might never even run, and the row is immediately
+        // visible on Migration Monitoring the instant this transaction commits - even if the
+        // background staging/submission phase below is lost entirely (process crash/restart before
+        // it runs). See MigrationService.MapToListItem's widened CanReprocess for how that specific
+        // "lost background task" case recovers: a durably-persisted, never-attempted record is now
+        // reprocessable from Migration Monitoring, the same as one that's already failed once -
+        // otherwise it would sit permanently stuck with no actionable button, worse than today's
+        // behavior (nothing persisted yet, so a later click just retries from scratch). Only the
+        // actual staging/external-API call (MigrationService.InitiateMigrationAsync, via
+        // ProcessEntryNumbersSequentiallyAsync below) stays deferred to the background - per Step
+        // 11F Section 4's explicit "do not hold transactions open across external API calls."
+        //
+        // A persist failure here is the SAME "retain the originating Manual Validation request"
+        // case PrepareAndSubmitSplitValueAsync's own leading comment already documents (a genuine
+        // concurrent-submission conflict or transient DB error) - captured as the same
+        // "Migration Preparation Failed" RecordHistory entry this used to log from the background
+        // phase, now logged here instead, and processing continues with the next range value
+        // exactly as before (never rolling back a sibling value over another's failure).
+        var persistedMigrationRecordIds = new List<int>();
+        foreach (var kv in byRangeValue)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // Re-checked fresh immediately before staging (added 2026-12-06, finalized
-            // requirements verification: "if the user clicks Mark Ready for Migration multiple
-            // times while background preparation is running, ensure concurrent processing cannot
-            // create duplicate records, copy duplicate images or submit duplicate API requests") -
-            // `batch` itself is a snapshot taken when the click happened, which can go stale if
-            // another overlapping click (or this same batch's own earlier range values) already
-            // completed some of these combinations by the time this rangeValue's own turn comes up.
-            // Narrows the window before the unique-constraint/DbUpdateException catch inside
-            // PrepareAndSubmitSplitValueAsync (the actual, final correctness guarantee against a
-            // duplicate row/API submission) - this is a cheap, purely load-shedding skip, not a
-            // substitute for that guarantee.
-            var stillMissingTitles = await FilterStillMissingTitlesAsync(rangeBatch.RangeValue, rangeBatch.Titles, cancellationToken);
-            if (stillMissingTitles.Count == 0)
-            {
-                continue;
-            }
-
             var builtRecord = BuildMigrationRecordForRangeValue(
-                rangeBatch.RangeValue,
-                stillMissingTitles,
-                batch.MigrationBatchId,
+                kv.Key,
+                kv.Value,
+                migrationBatchId,
                 Models.Enums.MigrationType.ManualValidation,
-                batch.ProcessedByUserId,
-                batch.ProcessedByUsername,
+                _currentUserService.UserId,
+                displayName,
                 documentTypeLookup,
                 excludeOthersFromSubmission: false);
 
-            var result = await _migrationService.PrepareAndSubmitSplitValueAsync(builtRecord, cancellationToken);
-
-            if (!result.Success)
+            var persistResult = await _migrationService.PersistSplitValueRecordAsync(builtRecord, cancellationToken);
+            if (!persistResult.Success)
             {
-                var affectedRequestNumbers = rangeBatch.Titles.Select(t => t.RequestNumber).Distinct().ToList();
+                var affectedRequestNumbers = kv.Value.Select(t => t.RequestNumber).Distinct().ToList();
                 _logger.LogWarning(
-                    "ProcessReadyForMigrationBatchAsync: preparation failed for Entry Number '{RangeValue}' (RequestNumbers {RequestNumbers}): {Reason}",
-                    rangeBatch.RangeValue, string.Join(',', affectedRequestNumbers), result.FailureReason);
+                    "BuildReadyForMigrationBatchAsync: preparation failed for Entry Number '{RangeValue}' (RequestNumbers {RequestNumbers}): {Reason}",
+                    kv.Key, string.Join(',', affectedRequestNumbers), persistResult.FailureReason);
 
-                var affectedSiblings = await _context.ManualValidationRequests
-                    .Where(v => batch.SiblingIds.Contains(v.Id) && affectedRequestNumbers.Contains(v.RequestNumber))
-                    .ToListAsync(cancellationToken);
-
-                foreach (var sibling in affectedSiblings)
+                var affectedSiblings = group.Where(g => affectedRequestNumbers.Contains(g.RequestNumber)).ToList();
+                foreach (var affectedSibling in affectedSiblings)
                 {
                     _context.RecordHistory.Add(new RecordHistory
                     {
                         TableName = RecordHistoryTables.ManualValidationRequests,
-                        RecordId = sibling.Id,
-                        RefNo = sibling.RequestNumber,
+                        RecordId = affectedSibling.Id,
+                        RefNo = affectedSibling.RequestNumber,
                         Action = "Migration Preparation Failed",
-                        Remarks = $"Entry Number '{rangeBatch.RangeValue}': {result.FailureReason}",
-                        ByUserId = batch.ProcessedByUserId,
-                        ByUsername = batch.ProcessedByUsername ?? "system",
+                        Remarks = $"Entry Number '{kv.Key}': {persistResult.FailureReason}",
+                        ByUserId = _currentUserService.UserId,
+                        ByUsername = displayName ?? "system",
                         CreatedAt = DateTime.UtcNow,
                     });
                 }
 
                 await _context.SaveChangesAsync(cancellationToken);
+                continue;
             }
+
+            persistedMigrationRecordIds.Add(persistResult.MigrationRecordId!.Value);
         }
 
-        // Only once every batch has been attempted: re-check each sibling's own remaining
+        if (persistedMigrationRecordIds.Count == 0)
+        {
+            // Every missing combination failed to persist (and whatever had nothing missing was
+            // already flipped, synchronously, above) - nothing left for the background phase to do.
+            return null;
+        }
+
+        var siblingIds = group.Select(g => g.Id).ToList();
+
+        return new ReadyForMigrationBatch(migrationBatchId, _currentUserService.UserId, displayName, persistedMigrationRecordIds, siblingIds);
+    }
+
+    public async Task ProcessReadyForMigrationBatchAsync(ReadyForMigrationBatch batch, CancellationToken cancellationToken = default)
+    {
+        // STEP 11G.1 (2026-12-23) - persistence already happened synchronously inside
+        // MarkReadyForMigrationAsync/BuildReadyForMigrationBatchAsync; every id here already
+        // durably exists as a MigrationRecord (visible on Migration Monitoring) before this
+        // background phase ever starts. This now only drives the remaining staging/external-API
+        // phase, reusing MigrationService's own existing sequential driver - the same one Auto
+        // Migration's recovery path and Migration Monitoring's "re-trigger Ready for Migration"
+        // action already use, rather than a second hand-rolled rebuild-and-persist loop. A
+        // staging/API failure is recorded directly on its own MigrationRecord
+        // (RetryPending/Failed + LastFailureReason) by InitiateMigrationAsync/
+        // ProcessMigrationGroupAsync exactly as for any other migration, recoverable via Migration
+        // Monitoring's Reprocess - never rolling back a sibling value over another's failure.
+        await _migrationService.ProcessEntryNumbersSequentiallyAsync(batch.PersistedMigrationRecordIds, cancellationToken);
+
+        // Only once every id has been attempted: re-check each sibling's own remaining
         // combinations and flip Status to ReadyForMigration only for one with nothing missing left
         // - a sibling with a still-outstanding value (this attempt's failure, or a pre-existing one
         // from an earlier click) keeps its current Status and stays on the Manual Validation list.
@@ -1359,23 +1315,6 @@ public class ManualValidationService : IManualValidationService
         }
 
         await _context.SaveChangesAsync(cancellationToken);
-    }
-
-    // Fresh re-check (added 2026-12-06, concurrency verification pass) - re-queries
-    // MigrationRecordTitles right now for exactly the (RequestNumber, rangeValue) combinations
-    // `titles` represents, returning only the ones that still don't have a row. Used immediately
-    // before staging/building a split value's graph, to skip a title a concurrent, overlapping
-    // attempt already finished since the batch snapshot was taken.
-    private async Task<List<TitleSubmission>> FilterStillMissingTitlesAsync(string rangeValue, IReadOnlyList<TitleSubmission> titles, CancellationToken cancellationToken)
-    {
-        var requestNumbers = titles.Select(t => t.RequestNumber).Distinct().ToList();
-        var existingNow = (await _context.MigrationRecordTitles.AsNoTracking()
-            .Where(t => requestNumbers.Contains(t.RequestNumber) && t.RangeEntryNumber == rangeValue)
-            .Select(t => t.RequestNumber)
-            .ToListAsync(cancellationToken))
-            .ToHashSet();
-
-        return titles.Where(t => !existingNow.Contains(t.RequestNumber)).ToList();
     }
 
     // Builds the in-memory MigrationRecord + MigrationRecordTitles + MigrationDocuments graph for
@@ -1755,82 +1694,6 @@ public class ManualValidationService : IManualValidationService
     //   3. If still ambiguous after that (a genuinely Repeating Title Number), return every
     //      remaining candidate for the caller to show a manual-selection window instead of
     //      picking one arbitrarily.
-    // Calls the external GetTitleSequence API (PHILARIS-RD - the same external system as SD Auto
-    // Conversion, see ISdAutoConversionClient) instead of matching against local CodeLookups
-    // data. 2026-12-18 defect fix: a single match is now only RETURNED to the caller, never
-    // persisted here - it must stay an unsaved modification (same as any other Title Record
-    // field edit) until the user's own page Save, so a retrieval the user never saves doesn't
-    // silently survive a Close/Back/refresh. (Superseded: this used to persist a single match
-    // immediately via PersistTitleSequenceAsync, per an explicit 2026-11-12 instruction that is
-    // now reversed.) request.RecordId is still validated against an active record (same
-    // NotFoundException contract as before), just without writing to it. More than one match is
-    // a genuine "Repeating Title Number" - every candidate is returned, not persisted, for the
-    // user to pick from via SelectTitleSequenceAsync, which likewise now only validates and never
-    // persists.
-    public async Task<TitleSequenceDto> RetrieveTitleSequenceAsync(RetrieveTitleSequenceRequestDto request, CancellationToken cancellationToken = default)
-    {
-        var rdCode = request.RdCode.Trim();
-        var titleType = request.TitleType.Trim();
-        var titleNo = request.Title.Trim();
-
-        if (titleNo.Length == 0 || titleType.Length == 0)
-        {
-            throw new NotFoundException("No Title Sequence record was found.");
-        }
-
-        var result = await _sdAutoConversionClient.GetTitleSequenceAsync(
-            new SdTitleSequenceRequest { RdCode = rdCode, TitleType = titleType, TitleNo = titleNo },
-            cancellationToken);
-
-        if (!result.IsSuccess)
-        {
-            _logger.LogError(
-                "GetTitleSequence failed for RecordId {RecordId}, RdCode {RdCode}, TitleNo {TitleNo}: {Error}",
-                request.RecordId, rdCode, titleNo, result.ErrorMessage);
-            throw new NotFoundException(result.ErrorMessage ?? "No Title Sequence record was found.");
-        }
-
-        if (result.Results.Count == 0)
-        {
-            throw new NotFoundException("No Title Sequence record was found.");
-        }
-
-        if (result.Results.Count == 1)
-        {
-            var sequence = result.Results[0].TitleSeq.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            // Validate request.RecordId still belongs to an active record (same NotFoundException
-            // contract this call always had), but no longer write to it - see this method's own
-            // doc comment above.
-            await GetActiveRecordAsync(request.RecordId, cancellationToken);
-            return new TitleSequenceDto { Sequence = sequence };
-        }
-
-        return new TitleSequenceDto
-        {
-            IsAmbiguous = true,
-            Candidates = result.Results.Select(x => new TitleSequenceCandidateDto
-            {
-                RdCode = x.RdCode,
-                Title = x.TitleNo ?? titleNo,
-                TitleType = x.TitleType ?? titleType,
-                Pbl = x.Pbl,
-                Sequence = x.TitleSeq.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            }).ToArray(),
-        };
-    }
-
-    // Selecting a candidate from the "Repeating Title Number" picker is still part of Retrieve
-    // Title Sequence, not a Save (2026-12-18 defect fix - see RetrieveTitleSequenceAsync's own
-    // doc comment) - this must only validate recordId against an active record (same
-    // NotFoundException contract as before, so a stale/missing RecordId still surfaces the same
-    // error), never persist sequence itself. The caller (manual-validation-details.js) already
-    // knows the exact value it asked the user to pick and keeps it as an unsaved modification
-    // client-side until the page's own Save.
-    public async Task SelectTitleSequenceAsync(int recordId, string sequence, CancellationToken cancellationToken = default)
-    {
-        await GetActiveRecordAsync(recordId, cancellationToken);
-    }
-
     private async Task<ManualValidationRequest> GetActiveRecordAsync(int id, CancellationToken cancellationToken) =>
         await _context.ManualValidationRequests
             .FirstOrDefaultAsync(r => r.Id == id && r.MigratedAt == null, cancellationToken)
@@ -1889,6 +1752,1837 @@ public class ManualValidationService : IManualValidationService
         }
 
         return group;
+    }
+
+    // STEP 1 (2026-12-22, Repeated Title Record Consolidation and Comma-Separated Display) - a
+    // read-only preview of the proposed consolidated Title Record display model, built and
+    // verified in isolation per the client's own staged rollout instruction. Deliberately NOT
+    // called from OpenForEditAsync/MapToDetail (the live Details page) and NOT consumed by
+    // SaveAsync/Title Sequence retrieval/Action History/Ready for Migration - none of those are
+    // touched in this step. Reuses GetEntryNumberGroupAsync's existing eligibility (RdCode +
+    // EntryNumberRange match, excludes MigratedAt/ReadyForMigration) unchanged - no separate
+    // eligibility logic is introduced here, and FolderPath never participates (same as every
+    // other grouping/partitioning method in this file).
+    public async Task<IReadOnlyList<ManualValidationLogicalTitleRecordDto>> GetLogicalTitleRecordsAsync(int id, CancellationToken cancellationToken = default)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        var group = await GetEntryNumberGroupAsync(record, cancellationToken);
+        return BuildLogicalTitleRecords(group);
+    }
+
+    // STEP 6 (2026-12-22, Migration Table Compatibility and Ready for Migration Validation) -
+    // a logical-Title-Record-aware Ready for Migration missing-field gate. As of STEP 11F
+    // (2026-12-23), this IS wired into the live MarkReadyForMigrationAsync below (via the shared
+    // BuildLogicalMissingFieldsResults helper just under this method) - it is no longer an isolated
+    // preview.
+    //
+    // Reuses ComputeMissingFields VERBATIM, per physical member, exactly as MarkReadyForMigrationAsync
+    // already does - this never weakens, bypasses, or duplicates that validation's own rules; it
+    // only re-surfaces the SAME per-member result at the LOGICAL Title Record granularity the
+    // consolidated display now uses, so the Details page can tell the user WHICH logical Title
+    // Record (and which of its underlying physical Request Numbers) is still incomplete, instead of
+    // the old group-wide, no-detail message MarkReadyForMigrationAsync used to raise.
+    //
+    // Motivating scenario (Step 6 Section 4): a logical Title Record's own Title Sequence display
+    // can be fully populated (aggregated from just ONE member - see BuildLogicalTitleRecords' own
+    // "0/1 distinct populated value" merge rule) while another member's OWN physical TitleSequence
+    // column is still blank, because propagating it there requires an explicit Retrieve/Save (Step
+    // 3A Section 4) that simply has not happened yet. ComputeMissingFields correctly still flags
+    // that member as incomplete - this helper's only job is to say WHICH logical Title Record (and
+    // which physical Request Number) that incompleteness belongs to. A fully-complete logical
+    // Title Record never appears in the result at all.
+    public async Task<IReadOnlyList<LogicalTitleRecordMissingFieldsResult>> ValidateLogicalTitleRecordsForReadyForMigrationPreviewAsync(int id, CancellationToken cancellationToken = default)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        var group = await GetEntryNumberGroupAsync(record, cancellationToken);
+        var currentLogicalRecords = BuildLogicalTitleRecords(group);
+        return BuildLogicalMissingFieldsResults(group, currentLogicalRecords);
+    }
+
+    // STEP 11F (2026-12-23, Ready for Migration Integration and Confirmed Group Protection) -
+    // extracted out of ValidateLogicalTitleRecordsForReadyForMigrationPreviewAsync (whose own
+    // behavior is unchanged - it just calls this with its own freshly-queried group) so
+    // MarkReadyForMigrationAsync below can reuse the EXACT SAME per-logical-Title-Record missing-
+    // field gate (Section 6: "integrate the existing verified logical missing-field helper where
+    // appropriate") instead of the old group-wide, no-detail message it used to raise. Pure/
+    // synchronous - no I/O, never mutates anything.
+    private static List<LogicalTitleRecordMissingFieldsResult> BuildLogicalMissingFieldsResults(
+        List<ManualValidationRequest> group,
+        IReadOnlyList<ManualValidationLogicalTitleRecordDto> currentLogicalRecords)
+    {
+        var results = new List<LogicalTitleRecordMissingFieldsResult>();
+        for (var i = 0; i < currentLogicalRecords.Count; i++)
+        {
+            var cluster = currentLogicalRecords[i];
+            var label = $"Title Record {i + 1}";
+            var memberIdSet = new HashSet<int>(cluster.MemberRecordIds);
+            var members = group.Where(r => memberIdSet.Contains(r.Id)).ToList();
+
+            var incompleteMembers = members
+                .Select(m => (Member: m, Missing: ComputeMissingFields(m)))
+                .Where(x => x.Missing.Length > 0)
+                .ToList();
+
+            if (incompleteMembers.Count == 0)
+            {
+                continue;
+            }
+
+            var missingFieldCodes = incompleteMembers.SelectMany(x => x.Missing).Distinct().ToArray();
+            var missingFieldNames = missingFieldCodes.Select(c => MissingFieldDisplayNames.TryGetValue(c, out var name) ? name : c).ToArray();
+            var affectedRequestNumbers = incompleteMembers.Select(x => x.Member.RequestNumber).ToArray();
+
+            // The spec's own proposed wording is used verbatim for the common case this feature
+            // exists for (every incomplete member is missing ONLY Title Sequence confirmation); any
+            // other combination of missing mandatory fields falls back to a generic, still
+            // per-logical-Title-Record message naming exactly which fields are missing.
+            var message = missingFieldCodes.Length == 1 && missingFieldCodes[0] == "titleSequence"
+                ? $"{label}: Title Sequence confirmation is pending for one or more underlying records. Please retrieve the Title Sequence and save before proceeding with migration."
+                : $"{label}: Please complete all mandatory fields ({string.Join(", ", missingFieldNames)}) for the underlying record(s) before proceeding with migration.";
+
+            results.Add(new LogicalTitleRecordMissingFieldsResult(
+                label,
+                cluster.MemberRecordIds,
+                affectedRequestNumbers,
+                missingFieldNames,
+                message));
+        }
+
+        return results;
+    }
+
+    private static readonly Dictionary<string, string> MissingFieldDisplayNames = new()
+    {
+        ["rdCode"] = "RD Code",
+        ["rdName"] = "RD Name",
+        ["entry"] = "Entry Number",
+        ["title"] = "Title Number",
+        ["titleType"] = "Title Type",
+        ["titleSequence"] = "Title Sequence",
+    };
+
+    // Clusters `group` (already ordered ascending by Id - GetEntryNumberGroupAsync) into logical
+    // Title Records in three nested levels - Title Number, then Title Type, then Title Sequence.
+    // STEP 3 (2026-12-22, Logical Title Record Identity and Title Sequence Retrieval) replaced
+    // Step 1's original "one cluster per Title Number, with an in-cluster HasTitleTypeConflict/
+    // HasTitleSequenceConflict flag" model with this one, per explicit client direction: "Do not
+    // assume that identical Title Numbers always represent the same actual title" - two members
+    // sharing a Title Number but a genuinely different, POPULATED Title Type or Title Sequence are
+    // not the same title at all (Title Sequence specifically exists to disambiguate otherwise-
+    // identical titles - see RetrieveTitleSequenceForLogicalTitleRecordAsync's own "Repeating
+    // Title Number" comment),
+    // so they must now become SEPARATE logical Title Records instead of one conflict-flagged one.
+    //
+    // Level 1 (Title Number) is unchanged from Step 1: a blank/whitespace Title Number never
+    // clusters with another blank one - each forms its own singleton, keyed by its own RecordId -
+    // mirroring GetEntryNumberGroupAsync's own rule that a blank RdCode/EntryNumberRange never
+    // groups either.
+    //
+    // Levels 2 and 3 (Title Type, then Title Sequence) both apply the exact same rule, via
+    // SplitByIdentityField: 0 or 1 DISTINCT POPULATED value among the members being considered
+    // means there is no genuine disagreement yet (most records have no Title Sequence at all, and
+    // many have no ambiguity in Title Type either) - they all stay together, matching today's
+    // default/common case (S3-01). Only once 2+ DISTINCT POPULATED values exist does a real
+    // identity question arise, and splitting (not flagging) is the answer: one bucket per distinct
+    // populated value, PLUS a separate bucket for any member whose own value is still blank - a
+    // blank value is NEVER arbitrarily folded into one specific populated bucket over another
+    // (S3-11 - "a third record with a blank sequence must not be arbitrarily assigned to either
+    // group"). Because splitting is exhaustive down to at most one distinct populated value per
+    // final bucket, HasTitleTypeConflict/HasTitleSequenceConflict on the DTOs this method produces
+    // will not actually be true in practice any more (ResolveSingleValueOrConflict only reports a
+    // conflict when 2+ distinct values remain, which can no longer happen after splitting) - the
+    // fields themselves are kept on the DTO for shape stability and because SaveLogicalTitleRecord-
+    // PreviewAsync still defensively checks them.
+    private static List<ManualValidationLogicalTitleRecordDto> BuildLogicalTitleRecords(List<ManualValidationRequest> group)
+    {
+        var byTitleNumber = PartitionByBlankAwareKey(group, r => r.Title);
+
+        var result = new List<ManualValidationLogicalTitleRecordDto>();
+        foreach (var titleNumberBucket in byTitleNumber)
+        {
+            foreach (var titleTypeBucket in SplitByIdentityField(titleNumberBucket, r => r.TitleType?.ToString()))
+            {
+                foreach (var finalBucket in SplitByIdentityField(titleTypeBucket, r => r.TitleSequence))
+                {
+                    result.Add(BuildOneLogicalTitleRecord(finalBucket));
+                }
+            }
+        }
+
+        return result;
+    }
+
+    // Level 1 grouping key, factored out unchanged from Step 1's own inline logic: trimmed,
+    // ordinal case-insensitive value, except a blank/whitespace value always forms its own
+    // singleton (keyed by RecordId so two blanks never collide), never merged with another blank.
+    private static List<List<ManualValidationRequest>> PartitionByBlankAwareKey(List<ManualValidationRequest> members, Func<ManualValidationRequest, string?> selector)
+    {
+        var bucketsByKey = new Dictionary<string, List<ManualValidationRequest>>(StringComparer.OrdinalIgnoreCase);
+        var keyOrder = new List<string>();
+
+        foreach (var r in members)
+        {
+            var raw = selector(r);
+            var key = string.IsNullOrWhiteSpace(raw) ? $"__blank:{r.Id}" : raw.Trim();
+            if (!bucketsByKey.TryGetValue(key, out var bucket))
+            {
+                bucket = [];
+                bucketsByKey[key] = bucket;
+                keyOrder.Add(key);
+            }
+
+            bucket.Add(r);
+        }
+
+        return keyOrder.Select(k => bucketsByKey[k]).ToList();
+    }
+
+    // Levels 2/3 grouping rule (Title Type, then Title Sequence - see BuildLogicalTitleRecords'
+    // own comment for the business reasoning): 0 or 1 distinct POPULATED value among `members`
+    // keeps everyone together in a single bucket (a blank value here is simply "no information
+    // yet", not a disagreement). 2+ distinct populated values are a genuine identity split: one
+    // bucket per distinct value (first-seen order), plus one separate trailing bucket for every
+    // member whose own value is blank - that blank bucket is never merged into any of the
+    // specific populated buckets, since there is no way to know which one it actually belongs to.
+    private static List<List<ManualValidationRequest>> SplitByIdentityField(List<ManualValidationRequest> members, Func<ManualValidationRequest, string?> selector)
+    {
+        var distinctPopulated = new List<string>();
+        var seenPopulated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in members)
+        {
+            var value = selector(r)?.Trim();
+            if (!string.IsNullOrEmpty(value) && seenPopulated.Add(value))
+            {
+                distinctPopulated.Add(value);
+            }
+        }
+
+        if (distinctPopulated.Count <= 1)
+        {
+            return [members];
+        }
+
+        var bucketsByValue = new Dictionary<string, List<ManualValidationRequest>>(StringComparer.OrdinalIgnoreCase);
+        List<ManualValidationRequest>? blankBucket = null;
+
+        foreach (var r in members)
+        {
+            var value = selector(r)?.Trim();
+            if (string.IsNullOrEmpty(value))
+            {
+                blankBucket ??= [];
+                blankBucket.Add(r);
+                continue;
+            }
+
+            if (!bucketsByValue.TryGetValue(value, out var bucket))
+            {
+                bucket = [];
+                bucketsByValue[value] = bucket;
+            }
+
+            bucket.Add(r);
+        }
+
+        var result = distinctPopulated.Select(v => bucketsByValue[v]).ToList();
+        if (blankBucket != null)
+        {
+            result.Add(blankBucket);
+        }
+
+        return result;
+    }
+
+    private static ManualValidationLogicalTitleRecordDto BuildOneLogicalTitleRecord(List<ManualValidationRequest> members)
+    {
+        var (titleType, titleTypeConflict, conflictingTitleTypes) = ResolveSingleValueOrConflict(members.Select(m => m.TitleType?.ToString()));
+        var (titleSequence, titleSequenceConflict, conflictingTitleSequences) = ResolveSingleValueOrConflict(members.Select(m => m.TitleSequence));
+
+        return new ManualValidationLogicalTitleRecordDto
+        {
+            Title = members[0].Title?.Trim(),
+            TitleType = titleType,
+            HasTitleTypeConflict = titleTypeConflict,
+            ConflictingTitleTypes = conflictingTitleTypes,
+            Plan = AggregateDistinctCsv(members.Select(m => m.Plan)),
+            Block = AggregateDistinctCsv(members.Select(m => m.Block)),
+            Lot = AggregateDistinctCsv(members.Select(m => m.Lot)),
+            TitleSequence = titleSequence,
+            HasTitleSequenceConflict = titleSequenceConflict,
+            ConflictingTitleSequences = conflictingTitleSequences,
+            MemberRecordIds = members.Select(m => m.Id).ToArray(),
+            Members = members.Select(m => new ManualValidationTitleRecordDto
+            {
+                RecordId = m.Id,
+                Title = m.Title,
+                TitleType = m.TitleType?.ToString(),
+                Plan = m.Plan,
+                Block = m.Block,
+                Lot = m.Lot,
+                TitleSequence = m.TitleSequence,
+                MissingFields = ComputeMissingFields(m)
+                    .Where(f => f is "title" or "titleType" or "plan" or "block" or "lot" or "titleSequence")
+                    .ToArray(),
+            }).ToArray(),
+        };
+    }
+
+    // Distinct, de-duplicated, comma-joined display value for Plan/Block/Lot (business
+    // requirement: "Display distinct comma-separated values"). STEP 1A (2026-12-22): Plan/Block/
+    // Lot are HasMaxLength(255) (vs. Title/TitleSequence's 50) and already legitimately store more
+    // than one comma-separated sub-value per physical row (e.g. a single extraction's own Plan
+    // already being "100, 200") - so each raw value is first split on "," into individual tokens
+    // before de-duplication, not treated as one opaque string; this is what makes "100, 100" + "100"
+    // correctly collapse to "100" instead of becoming "100, 100, 100". Tokens are trimmed and empty
+    // ones dropped (ignore empty when populated values exist); duplicates are removed across ALL
+    // members' tokens together (ordinal case-insensitive, so "ABC"/"abc" count as the same value);
+    // surviving tokens are never reformatted/reparsed (requirement: preserve leading zeros and
+    // meaningful identifier formatting - e.g. "010" is preserved exactly, never parsed as a number,
+    // and "001"/"1" are kept as two distinct values since they are different strings); order is
+    // first-occurrence order across the cluster's own member order (ascending Id). Title Number and
+    // Title Sequence deliberately do NOT use this helper - see ResolveSingleValueOrConflict, which
+    // never splits its input.
+    private static string? AggregateDistinctCsv(IEnumerable<string?> values)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var distinct = new List<string>();
+
+        foreach (var raw in values)
+        {
+            if (raw is null)
+            {
+                continue;
+            }
+
+            foreach (var token in raw.Split(','))
+            {
+                var trimmed = token.Trim();
+                if (string.IsNullOrEmpty(trimmed))
+                {
+                    continue;
+                }
+
+                if (seen.Add(trimmed))
+                {
+                    distinct.Add(trimmed);
+                }
+            }
+        }
+
+        return distinct.Count == 0 ? null : string.Join(", ", distinct);
+    }
+
+    // Title Type/Title Sequence must never be silently merged or arbitrarily picked when a
+    // cluster's members genuinely disagree (requirement: do not silently treat genuinely
+    // different titles as identical). When every non-blank value across the cluster agrees, that
+    // single value is returned; when more than one DISTINCT non-blank value exists, Value is null
+    // and HasConflict/ConflictingValues surface every distinct value found, for the caller to
+    // resolve explicitly rather than this method picking one on its own.
+    private static (string? Value, bool HasConflict, IReadOnlyList<string> ConflictingValues) ResolveSingleValueOrConflict(IEnumerable<string?> values)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var distinct = new List<string>();
+
+        foreach (var raw in values)
+        {
+            var trimmed = raw?.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                continue;
+            }
+
+            if (seen.Add(trimmed))
+            {
+                distinct.Add(trimmed);
+            }
+        }
+
+        return distinct.Count switch
+        {
+            0 => (null, false, Array.Empty<string>()),
+            1 => (distinct[0], false, Array.Empty<string>()),
+            _ => (null, true, distinct),
+        };
+    }
+
+    // Column limits mirrored from ManualValidationRequestConfiguration.cs (single source of
+    // truth) - checked explicitly here so a too-long consolidated value is rejected with a clear
+    // message instead of being silently truncated by the database provider.
+    private const int TitleMaxLength = 50;
+    private const int PlanBlockLotMaxLength = 255;
+    private const int TitleSequenceMaxLength = 50;
+
+    // STEP 2 (2026-12-22, Consolidated Title Record Editing and Save Behaviour), strengthened by
+    // STEP 2A (2026-12-22, Consolidated Title Record Save Safeguards) - persists an edit made to
+    // ONE logical (consolidated) Title Record, built and verified in isolation per the client's
+    // own staged rollout instruction. Deliberately NOT added to IManualValidationService and NOT
+    // called from ManualValidationController - not reachable from the live Details page yet; the
+    // existing production SaveAsync (single-physical-row payload) is completely untouched and
+    // remains the only Save path in actual use.
+    //
+    // Flow: re-locate the live RdCode/EntryNumberRange group from AnchorRecordId, recompute the
+    // CURRENT server-side logical clusters via BuildLogicalTitleRecords (never trust the client's
+    // own remembered clustering), and find the cluster that still contains AnchorRecordId. The
+    // request's own MemberRecordIds must then match that cluster's current membership EXACTLY
+    // (same set, both directions) - any mismatch (a sibling migrated/went to Ready for Migration
+    // since the page opened, a brand-new AI submission landed with the same Title Number, a
+    // stale/forged/overlapping id list) throws ConflictException rather than silently applying
+    // part of the request, so the caller is forced to reload and retry against the live group.
+    //
+    // STEP 2A #1 (group member locking): the production SaveAsync only ever checked its own
+    // primary record's lock and deliberately let group siblings be written regardless of their
+    // own lock state (RD Code/Entry Number are "shared by design" fields - see SaveAsync's own
+    // comment). A consolidated Title Record Save is different: it is INTENTIONALLY writing to
+    // every member, so every member's own lock is checked here, in addition to the anchor's -
+    // EnsureNotLockedByAnotherUser itself is unchanged (reused as-is), only called more broadly,
+    // isolated to this method.
+    //
+    // STEP 2A #2 (concurrent field modification): Original* on the request is the baseline the
+    // client is editing FROM - exactly what GetLogicalTitleRecordsAsync returned the last
+    // time this page was opened/reloaded (same "stable snapshot" principle as MemberRecordIds,
+    // never rediscovered or trusted blindly - see below). For each field: "did the user actually
+    // edit it" is (normalized submitted value) != (normalized Original* baseline), and "did it
+    // drift underneath them" is (normalized Original* baseline) != (that field's CURRENT live
+    // aggregate, recomputed fresh above). A field the user never touched is never written,
+    // regardless of drift - nothing to reconcile, the live value already reflects whatever
+    // happened concurrently. A field the user DID edit, but whose baseline no longer matches the
+    // live value, throws ConflictException before anything is mutated - this is what stops "User
+    // A submits their original, now-stale 'Plan=100, 200' over User B's already-saved
+    // 'Plan=100, 400'" (the spec's own example) instead of silently reverting User B's save.
+    // Everything here is an APPLICATION-level check-then-act validation, not a database-enforced
+    // one: ManualValidationRequestConfiguration.cs does not mark Title/Plan/Block/Lot/TitleType as
+    // EF Core concurrency tokens, so SaveChangesAsync's own UPDATE statement has no WHERE-clause
+    // protection against a second write landing in the narrow window between this method's own
+    // read and its own SaveChangesAsync call. Closing that residual window for real would need a
+    // concurrency-token (e.g. rowversion) column - a schema change, explicitly out of scope here -
+    // so this is reported as a known, accepted limitation rather than masked with speculative code
+    // that could not actually close it (see the Step 2A report for the written-up version of this
+    // paragraph).
+    //
+    // Each field is normalized first (Plan/Block/Lot via the same AggregateDistinctCsv used for
+    // display - Step 1A), only a field whose normalized value actually differs from its baseline
+    // is written, and it is written identically (the whole normalized string) to every member -
+    // never redistributed across members by token position. This is what makes "Save without
+    // modifications" and "change Plan, leave Block/Lot alone" both preserve the originals exactly
+    // as the business example requires. STEP 2A #4 (Title Type conflict): while
+    // ResolveSingleValueOrConflict reports a conflict for this cluster, a BLANK submitted Title
+    // Type is accepted as a no-op (it matches what the conflicted display itself shows), but any
+    // NON-blank submitted Title Type is an explicit attempted correction that Step 2 cannot yet
+    // apply safely (which member's value would it overwrite, and does it even resolve the
+    // disagreement?) - that now throws BusinessValidationException instead of being silently
+    // dropped; real conflict-resolution UX is Step 3's job. All property mutations happen before
+    // the single SaveChangesAsync call, and only when at least one field actually changed - so a
+    // no-op Save never touches the database at all, and a partially invalid/conflicting request
+    // never persists anything, matching the production SaveAsync's own group-wide +
+    // single-SaveChangesAsync pattern.
+    //
+    // STEP 3 (2026-12-22, Logical Title Record Identity and Title Sequence Retrieval), REVISED by
+    // STEP 3A (2026-12-22, Correct Logical Title Sequence Retrieval and Save Behaviour) - Title
+    // Sequence is NO LONGER governed solely by the generic submitted-vs-baseline-vs-live pattern
+    // used for every other field (Step 3's original design): that comparison alone cannot tell
+    // "the user never touched this field" apart from "the user explicitly re-retrieved/selected a
+    // value that happens to equal what was already displayed" (Step 3A Section 4), and Step 3's
+    // blanket rejection of any simultaneous identity + sequence change (its old Section 5 rule)
+    // turned out to block a legitimate workflow (Step 3A Section 2 - corrected Title Number/Type
+    // together with a freshly-retrieved sequence for that SAME new identity). Both are replaced by
+    // TitleSequenceRetrievalToken - a server-signed (Data Protection), time-limited context minted
+    // by Retrieve/Select and re-validated here against the member set, current user, RD Code
+    // (proxied via the live anchor record - see below), and the CURRENT Title/TitleType actually
+    // being saved. A valid token always applies its Sequence (even if it equals the baseline -
+    // this is what satisfies "explicit same-value confirmation"); without one, a differing
+    // non-blank submission is rejected outright, and any identity change clears a previously
+    // persisted sequence that no fresh token vouches for, so a stale value can never survive into
+    // Ready for Migration. Changing RD Code remains outside this method's own input surface
+    // entirely - a flagged, documented remaining dependency, not fully enforceable here today.
+    // Plan/Block/Lot changes never interact with any of this, since they are not part of the
+    // retrieval request to begin with. See the decision tree inline below for the exact logic.
+    // STEP 3A (2026-12-22, Correct Logical Title Sequence Retrieval and Save Behaviour) - the
+    // server-verifiable "retrieval/selection context" required by Section 3, instead of a bare
+    // client boolean. Minted by Retrieve/Select (below) via Data Protection (ASP.NET Core's own
+    // existing mechanism - already configured in Program.cs for antiforgery tokens, reused here
+    // rather than hand-rolling new signing infrastructure), carried verbatim by the client into
+    // SelectTitleSequenceForLogicalTitleRecordAsync and/or
+    // ApplyLogicalTitleRecordChanges, and re-validated there against whatever is actually
+    // being saved. MemberRecordIds is the logical membership this retrieval was performed for;
+    // RdCode/Title/TitleType are exactly what was sent to the external API (the CURRENT edited
+    // identity, per Section 1); Sequence is the single resolved value (null while still
+    // IsAmbiguous); CandidateSequences is only populated for an ambiguous retrieval, and only the
+    // Select step consumes it; UserId binds the context to whoever performed the retrieval.
+    private sealed class TitleSequenceRetrievalContext
+    {
+        public List<int> MemberRecordIds { get; set; } = [];
+        public string RdCode { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        public string TitleType { get; set; } = string.Empty;
+        public string? Sequence { get; set; }
+        public List<string>? CandidateSequences { get; set; }
+        public int? UserId { get; set; }
+    }
+
+    private string ProtectRetrievalContext(TitleSequenceRetrievalContext context)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(context);
+        return _titleSequenceRetrievalProtector.Protect(json, TimeSpan.FromHours(1));
+    }
+
+    private TitleSequenceRetrievalContext UnprotectRetrievalContext(string token)
+    {
+        try
+        {
+            var json = _titleSequenceRetrievalProtector.Unprotect(token);
+            return System.Text.Json.JsonSerializer.Deserialize<TitleSequenceRetrievalContext>(json)
+                ?? throw new InvalidOperationException("Empty retrieval context.");
+        }
+        catch (Exception ex) when (ex is not BusinessValidationException)
+        {
+            throw new BusinessValidationException("Your Title Sequence retrieval has expired or is invalid. Please retrieve it again.");
+        }
+    }
+
+    // STEP 11B (2026-12-22, Server-Protected Whole-Group Editing Snapshot) - a signed, time-limited
+    // baseline of the COMPLETE eligible Entry Number group as it exists at the moment the Details
+    // page is opened, so a later unified Save (Step 11C) can prove nothing about that group's
+    // physical membership, logical Title Record clustering, or supporting-document mapping drifted
+    // between open and Save - without ever trusting an arbitrary client-submitted "Original" value
+    // (the server-issued payload below IS the authoritative baseline). Uses its own, SEPARATE Data
+    // Protection purpose (_editingSnapshotProtector) from the Title Sequence retrieval token above -
+    // the two must never cross-validate (verified by this step's own S11B-19). Deliberately NOT
+    // called from OpenForEditAsync/the live Details page yet, and NOT consumed by any Save path -
+    // isolated and harness-tested only, per the client's own staged rollout instruction (same
+    // pattern as every other STEP already in this file).
+    //
+    // Original RD Code/EntryNumberRange are captured here so a later legitimate General Information
+    // correction can still be told apart from a genuine external drift (Step 11C's own job) - this
+    // step only captures and re-verifies the baseline, it never judges "is this change intentional."
+    private sealed class EditingSnapshotDocumentContext
+    {
+        public int Index { get; set; }
+        public int OwnerRecordId { get; set; }
+        public string IdentityKey { get; set; } = string.Empty;
+
+        // STEP 11C (2026-12-22, Unified Manual Validation Save and Transaction Integration) -
+        // extends Step 11B's identity/position-only protection with the document's own mutable
+        // classification/rename state and its full original source path, so a classification or
+        // rename-only drift (identity/index/ownership unchanged) is independently detectable
+        // (ValidateWholeGroupEditingSnapshotAsync's new DocumentStateChanged check) instead of
+        // silently passing as "unchanged" the way Step 11B's own narrower check intentionally did.
+        public string? SourceImagePath { get; set; }
+        public string? DocumentTypeCode { get; set; }
+        public string? DocumentId { get; set; }
+        public string? DocumentName { get; set; }
+        public string? RenamedFileName { get; set; }
+    }
+
+    private sealed class WholeGroupEditingSnapshotContext
+    {
+        public int? UserId { get; set; }
+        public int AnchorRecordId { get; set; }
+        public string RdCode { get; set; } = string.Empty;
+        public string EntryNumberRange { get; set; } = string.Empty;
+
+        // STEP 11C (2026-12-22) - captured purely as the baseline "original" value for the unified
+        // Save's response/Action History use; never itself a hard-reject trigger (RdName is a
+        // derived, read-only lookup off RdCode, re-resolved fresh at Save time from CodeLookups,
+        // exactly as production SaveAsync already does - a legitimate external CodeLookups
+        // correction must never block an otherwise-valid Save).
+        public string? RdName { get; set; }
+        public List<int> MemberRecordIds { get; set; } = [];
+        public List<List<int>> LogicalRecordMemberIdGroups { get; set; } = [];
+        public List<ManualValidationTitleRecordDto> Members { get; set; } = [];
+        public List<EditingSnapshotDocumentContext> Documents { get; set; } = [];
+        public DateTime IssuedAtUtc { get; set; }
+    }
+
+    private string ProtectEditingSnapshotContext(WholeGroupEditingSnapshotContext context)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(context);
+        return _editingSnapshotProtector.Protect(json, TimeSpan.FromHours(1));
+    }
+
+    private WholeGroupEditingSnapshotContext UnprotectEditingSnapshotContext(string token)
+    {
+        try
+        {
+            var json = _editingSnapshotProtector.Unprotect(token);
+            return System.Text.Json.JsonSerializer.Deserialize<WholeGroupEditingSnapshotContext>(json)
+                ?? throw new InvalidOperationException("Empty editing snapshot context.");
+        }
+        catch (Exception ex) when (ex is not BusinessValidationException)
+        {
+            throw new BusinessValidationException("Your editing snapshot has expired or is invalid. Please refresh and try again.");
+        }
+    }
+
+    // Same identity-keyed document list BuildCombinedDocuments/DocumentIdentityKey already produce
+    // for display/correction purposes, reduced to just the (position, owning physical record,
+    // physical identity) triple this snapshot needs to protect - never the document's own mutable
+    // fields (DocumentTypeCode/RenamedFileName/IsDuplicate), since those are allowed to change
+    // without invalidating the snapshot (only identity and position/ownership are protected here).
+    private static List<EditingSnapshotDocumentContext> BuildEditingSnapshotDocuments(List<ManualValidationRequest> group) =>
+        BuildCombinedDocuments(group).Select((d, index) => new EditingSnapshotDocumentContext
+        {
+            Index = index,
+            OwnerRecordId = d.OwnerRecordId,
+            IdentityKey = DocumentIdentityKey(d.Item),
+            SourceImagePath = d.Item.ImagePath,
+            DocumentTypeCode = d.Item.DocumentTypeCode,
+            DocumentId = d.Item.DocumentId,
+            DocumentName = d.Item.DocumentName,
+            RenamedFileName = d.Item.RenamedFileName,
+        }).ToList();
+
+    // Mints the snapshot. Read-only - reuses GetActiveRecordAsync/GetEntryNumberGroupAsync/
+    // BuildLogicalTitleRecords/BuildCombinedDocuments exactly as every other preview method here
+    // does, never mutates anything, never calls SaveChangesAsync (verified by S11B-20).
+    public async Task<WholeGroupEditingSnapshotResult> CreateWholeGroupEditingSnapshotAsync(int anchorRecordId, CancellationToken cancellationToken = default)
+    {
+        var anchor = await GetActiveRecordAsync(anchorRecordId, cancellationToken);
+        var group = await GetEntryNumberGroupAsync(anchor, cancellationToken);
+        return MintEditingSnapshot(anchor, group);
+    }
+
+    // STEP 11C.1 (2026-12-22, Unified Save Final Backend Safeguards) - extracted out of
+    // CreateWholeGroupEditingSnapshotAsync (whose own behavior is unchanged - it just calls this
+    // with its own freshly-queried anchor/group) so SaveManualValidationUnifiedAsync's own
+    // post-commit response can mint its NEW snapshot from the EXACT SAME already-materialized
+    // `group` list its refreshed Detail/LogicalTitleRecords are built from, instead of issuing a
+    // SEPARATE fresh query that could - in a narrow race with another transaction arriving in the
+    // gap between the commit and this read - describe a membership slightly different from what
+    // was just shown to the caller (Section 6: "document mapping and document state in the
+    // refreshed snapshot match the displayed Details model"). Pure/synchronous - no I/O.
+    private WholeGroupEditingSnapshotResult MintEditingSnapshot(ManualValidationRequest anchor, List<ManualValidationRequest> group)
+    {
+        var logicalRecords = BuildLogicalTitleRecords(group);
+        var issuedAt = DateTime.UtcNow;
+
+        var context = new WholeGroupEditingSnapshotContext
+        {
+            UserId = _currentUserService.UserId,
+            AnchorRecordId = anchor.Id,
+            RdCode = anchor.RdCode ?? string.Empty,
+            EntryNumberRange = anchor.EntryNumberRange ?? string.Empty,
+            RdName = anchor.RdName,
+            MemberRecordIds = group.Select(r => r.Id).OrderBy(id => id).ToList(),
+            LogicalRecordMemberIdGroups = logicalRecords.Select(l => l.MemberRecordIds.OrderBy(id => id).ToList()).ToList(),
+            Members = group.Select(r => new ManualValidationTitleRecordDto
+            {
+                RecordId = r.Id,
+                Title = r.Title,
+                TitleType = r.TitleType?.ToString(),
+                Plan = r.Plan,
+                Block = r.Block,
+                Lot = r.Lot,
+                TitleSequence = r.TitleSequence,
+            }).ToList(),
+            Documents = BuildEditingSnapshotDocuments(group),
+            IssuedAtUtc = issuedAt,
+        };
+
+        var token = ProtectEditingSnapshotContext(context);
+        return new WholeGroupEditingSnapshotResult(token, issuedAt, issuedAt.AddHours(1));
+    }
+
+    // Same exact eligibility/query GetEntryNumberGroupAsync's own body uses, but keyed on an
+    // explicit (RdCode, EntryNumberRange) identity captured earlier by a snapshot, rather than a
+    // live ManualValidationRequest's CURRENT values - lets snapshot validation re-check the
+    // group's ORIGINAL identity even after the anchor's own RdCode/EntryNumberRange has since been
+    // legitimately corrected by this same Save (General Information corrections stay supported -
+    // distinguishing "legitimate correction" from "external drift" is Step 11C's own job; this
+    // helper only ever re-reads, it never judges). No "insert primary if missing" fallback (unlike
+    // GetEntryNumberGroupAsync) - there is no single "primary" record in this identity-keyed lookup.
+    private async Task<List<ManualValidationRequest>> GetGroupByIdentityAsync(string rdCode, string entryNumberRange, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(rdCode) || string.IsNullOrWhiteSpace(entryNumberRange))
+        {
+            return [];
+        }
+
+        return await _context.ManualValidationRequests
+            .Where(r => r.MigratedAt == null
+                && r.Status != ManualValidationStatus.ReadyForMigration
+                && r.RdCode == rdCode && r.EntryNumberRange == entryNumberRange)
+            .OrderBy(r => r.Id)
+            .ToListAsync(cancellationToken);
+    }
+
+    // Validates a previously-issued snapshot against the group's CURRENT live state. Checks, in
+    // order: token authenticity/expiration (UnprotectEditingSnapshotContext itself), the anchor
+    // record this snapshot was issued for, the authenticated user it was issued to, the exact
+    // eligible physical membership (a newly arrived sibling under the SAME RdCode/EntryNumberRange -
+    // whatever Title Number it carries - or an existing sibling that became migrated/
+    // ReadyForMigration, both change this set and fail the check; an unrelated submission under a
+    // different RdCode/EntryNumberRange never appears in this query at all, so it can never
+    // invalidate an unrelated snapshot), and the supporting-document identity mapping (position,
+    // owning physical record, and physical identity - never a document's own mutable fields).
+    // Deliberately does NOT compare individual members' Title/TitleType/Plan/Block/Lot/TitleSequence
+    // values against the snapshot's own baseline copies - detecting/arbitrating a genuine field-level
+    // edit-vs-drift conflict for those is Step 11C's job (ApplyLogicalTitleRecordChanges's own
+    // existing edited/drifted logic, reused there); this method only answers "is the group this
+    // snapshot describes still the SAME eligible group with the SAME documents," and returns the
+    // snapshot's own protected baseline values for Step 11C to use as its authoritative source -
+    // never anything a caller supplies.
+    public async Task<WholeGroupEditingSnapshotValidationResult> ValidateWholeGroupEditingSnapshotAsync(int anchorRecordId, string token, CancellationToken cancellationToken = default)
+    {
+        WholeGroupEditingSnapshotContext context;
+        try
+        {
+            context = UnprotectEditingSnapshotContext(token);
+        }
+        catch (BusinessValidationException ex)
+        {
+            return WholeGroupEditingSnapshotValidationResult.Invalid(anchorRecordId, WholeGroupEditingSnapshotFailureReason.InvalidOrExpiredToken, ex.Message);
+        }
+
+        if (context.AnchorRecordId != anchorRecordId)
+        {
+            return WholeGroupEditingSnapshotValidationResult.Invalid(anchorRecordId, WholeGroupEditingSnapshotFailureReason.AnchorMismatch,
+                "This editing snapshot belongs to a different Manual Validation record. Please refresh and try again.");
+        }
+
+        if (context.UserId != _currentUserService.UserId)
+        {
+            return WholeGroupEditingSnapshotValidationResult.Invalid(anchorRecordId, WholeGroupEditingSnapshotFailureReason.UserMismatch,
+                "This editing snapshot belongs to a different user. Please refresh and try again.");
+        }
+
+        // STEP 11C (2026-12-22) - a blank original RdCode/EntryNumberRange (e.g. a
+        // TargetRdNotIdentified record that has never had a real RD Code yet) is NOT a group
+        // identity GetGroupByIdentityAsync can ever re-match (it deliberately returns [] for a
+        // blank key - see its own comment, so a blank key can never accidentally match every other
+        // blank-RdCode row in the whole table). GetEntryNumberGroupAsync's own long-standing rule
+        // for this exact case is "a blank RdCode/EntryNumberRange never groups - forms a singleton
+        // of itself" (see its own comment) - mirrored here so a General Information correction
+        // starting from a genuinely blank RD Code (the unified Save's own documented, expected
+        // "assign a real RD Code" scenario) can still re-validate correctly instead of always
+        // failing as GroupMembershipChanged.
+        List<ManualValidationRequest> liveGroup;
+        if (string.IsNullOrWhiteSpace(context.RdCode) || string.IsNullOrWhiteSpace(context.EntryNumberRange))
+        {
+            var liveAnchor = await _context.ManualValidationRequests
+                .FirstOrDefaultAsync(r => r.Id == context.AnchorRecordId && r.MigratedAt == null, cancellationToken);
+            liveGroup = liveAnchor == null ? [] : await GetEntryNumberGroupAsync(liveAnchor, cancellationToken);
+        }
+        else
+        {
+            liveGroup = await GetGroupByIdentityAsync(context.RdCode, context.EntryNumberRange, cancellationToken);
+        }
+
+        var liveMemberIds = liveGroup.Select(r => r.Id).OrderBy(id => id).ToList();
+
+        if (!liveMemberIds.SequenceEqual(context.MemberRecordIds))
+        {
+            return WholeGroupEditingSnapshotValidationResult.Invalid(anchorRecordId, WholeGroupEditingSnapshotFailureReason.GroupMembershipChanged,
+                "This Entry Number group has changed since you opened it (a new submission arrived, or an existing record left the group). Please refresh and try again.");
+        }
+
+        var liveDocuments = BuildEditingSnapshotDocuments(liveGroup);
+        var documentsMatch = liveDocuments.Count == context.Documents.Count
+            && liveDocuments.Zip(context.Documents, (live, snap) =>
+                live.Index == snap.Index
+                && live.OwnerRecordId == snap.OwnerRecordId
+                && string.Equals(live.IdentityKey, snap.IdentityKey, StringComparison.OrdinalIgnoreCase))
+                .All(matches => matches);
+
+        if (!documentsMatch)
+        {
+            return WholeGroupEditingSnapshotValidationResult.Invalid(anchorRecordId, WholeGroupEditingSnapshotFailureReason.DocumentMappingChanged,
+                "The supporting documents for this Entry Number group have changed since you opened it. Please refresh and try again.");
+        }
+
+        // STEP 11C (2026-12-22) - a SEPARATE check from documentsMatch above: identity/position/
+        // ownership can stay exactly the same while a document's own mutable classification/rename
+        // state still drifted (e.g. another session already corrected its Document Type) - this
+        // must be its own distinct failure reason (DocumentStateChanged), not folded into
+        // DocumentMappingChanged, so a caller can tell "the document set itself changed" apart from
+        // "the same documents are still here, but one was reclassified/renamed since you opened it."
+        var documentsStateMatch = liveDocuments.Zip(context.Documents, (live, snap) =>
+            string.Equals(live.SourceImagePath, snap.SourceImagePath, StringComparison.Ordinal)
+            && string.Equals(live.DocumentTypeCode, snap.DocumentTypeCode, StringComparison.Ordinal)
+            && string.Equals(live.DocumentId, snap.DocumentId, StringComparison.Ordinal)
+            && string.Equals(live.DocumentName, snap.DocumentName, StringComparison.Ordinal)
+            && string.Equals(live.RenamedFileName, snap.RenamedFileName, StringComparison.Ordinal))
+            .All(matches => matches);
+
+        if (!documentsStateMatch)
+        {
+            return WholeGroupEditingSnapshotValidationResult.Invalid(anchorRecordId, WholeGroupEditingSnapshotFailureReason.DocumentStateChanged,
+                "A supporting document's classification or file name for this Entry Number group has changed since you opened it. Please refresh and try again.");
+        }
+
+        return new WholeGroupEditingSnapshotValidationResult(
+            true,
+            WholeGroupEditingSnapshotFailureReason.None,
+            null,
+            context.AnchorRecordId,
+            context.RdCode,
+            context.EntryNumberRange,
+            context.RdName,
+            context.MemberRecordIds,
+            context.LogicalRecordMemberIdGroups.Select(g => (IReadOnlyList<int>)g).ToList(),
+            context.Members.ToDictionary(m => m.RecordId));
+    }
+
+    // STEP 4 (2026-12-22, Consolidated Title Record Action History) - the field-level core used by
+    // SaveManualValidationUnifiedAsync (the live, production Save path). Mutates `group`'s tracked
+    // entities in place but never calls SaveChangesAsync itself - the caller decides when (and
+    // whether, alongside what else) to persist. `label` is this logical Title Record's own "Title
+    // Record N" display label (matching the existing production SaveAsync convention for per-row
+    // labels), used to prefix every change line this call appends to the shared `changeDescriptions`
+    // list.
+    // STEP 11C.1 (2026-12-22, Unified Save Final Backend Safeguards) - `originalRdCode`/
+    // `effectiveRdCode` are now EXPLICIT parameters, never inferred from a tracked entity's
+    // current property value - see this method's own Title Sequence token check and
+    // `identityChanging` below for why: reading a live `anchor.RdCode` after a caller has already
+    // mutated it would silently "hide" a genuine RD Code change from this method's own
+    // edited-identity detection (the caller's mutation ordering could never be trusted to
+    // communicate that reliably). The unified
+    // Save (SaveManualValidationUnifiedAsync) passes the Step 11B snapshot's PROTECTED
+    // original RdCode and the NEW value actually being persisted this Save - an authoritative,
+    // tamper-evident comparison, never a live read that could itself already reflect this same
+    // Save's own pending edit.
+    private LogicalTitleRecordSaveResult ApplyLogicalTitleRecordChanges(
+        List<ManualValidationRequest> group,
+        ManualValidationLogicalTitleRecordDto serverCluster,
+        ManualValidationLogicalTitleRecordSaveRequestDto request,
+        string label,
+        List<string> changeDescriptions,
+        string originalRdCode,
+        string effectiveRdCode)
+    {
+        var submittedIds = new HashSet<int>(request.MemberRecordIds);
+        var serverIds = new HashSet<int>(serverCluster.MemberRecordIds);
+        if (submittedIds.Count == 0 || !submittedIds.SetEquals(serverIds))
+        {
+            throw new ConflictException("This Title Record's group membership has changed since it was opened. Please refresh and try again.");
+        }
+
+        var members = group.Where(r => submittedIds.Contains(r.Id)).ToList();
+
+        // STEP 2A #1 - every affected member's own lock, not just the anchor's (see this method's
+        // own leading comment for why this intentionally differs from SaveAsync's precedent).
+        foreach (var member in members)
+        {
+            EnsureNotLockedByAnotherUser(member);
+        }
+
+        var newTitle = string.IsNullOrWhiteSpace(request.Title) ? null : request.Title.Trim();
+        if (newTitle != null && newTitle.Length > TitleMaxLength)
+        {
+            throw new BusinessValidationException($"Title Number cannot exceed {TitleMaxLength} characters.");
+        }
+
+        var newPlan = AggregateDistinctCsv([request.Plan]);
+        if (newPlan != null && newPlan.Length > PlanBlockLotMaxLength)
+        {
+            throw new BusinessValidationException($"Plan cannot exceed {PlanBlockLotMaxLength} characters.");
+        }
+
+        var newBlock = AggregateDistinctCsv([request.Block]);
+        if (newBlock != null && newBlock.Length > PlanBlockLotMaxLength)
+        {
+            throw new BusinessValidationException($"Block cannot exceed {PlanBlockLotMaxLength} characters.");
+        }
+
+        var newLot = AggregateDistinctCsv([request.Lot]);
+        if (newLot != null && newLot.Length > PlanBlockLotMaxLength)
+        {
+            throw new BusinessValidationException($"Lot cannot exceed {PlanBlockLotMaxLength} characters.");
+        }
+
+        // STEP 2A #4 - a conflicted Title Type cannot be silently corrected by this step. STEP 3
+        // extends the identical defensive check to Title Sequence - under the new splitting
+        // algorithm neither conflict flag should ever actually be true any more (splitting
+        // produces separate clusters instead - see BuildLogicalTitleRecords' own comment), but
+        // both checks are kept as defense-in-depth in case that invariant is ever changed.
+        TitleType? newTitleType = null;
+        if (serverCluster.HasTitleTypeConflict && !string.IsNullOrWhiteSpace(request.TitleType))
+        {
+            throw new BusinessValidationException("This Title Record's Title Type could not be determined because its members disagree. Resolving a Title Type conflict is not yet supported.");
+        }
+
+        if (!serverCluster.HasTitleTypeConflict)
+        {
+            if (!string.IsNullOrWhiteSpace(request.TitleType))
+            {
+                if (!Enum.TryParse<TitleType>(request.TitleType, ignoreCase: true, out var parsedTitleType))
+                {
+                    throw new BusinessValidationException($"'{request.TitleType}' is not a valid Title Type.");
+                }
+
+                newTitleType = parsedTitleType;
+            }
+        }
+
+        var newTitleSequence = string.IsNullOrWhiteSpace(request.TitleSequence) ? null : request.TitleSequence.Trim();
+        if (newTitleSequence != null && newTitleSequence.Length > TitleSequenceMaxLength)
+        {
+            throw new BusinessValidationException($"Title Sequence cannot exceed {TitleSequenceMaxLength} characters.");
+        }
+
+        if (serverCluster.HasTitleSequenceConflict && newTitleSequence != null)
+        {
+            throw new BusinessValidationException("This Title Record's Title Sequence could not be determined because its members disagree. Resolving a Title Sequence conflict is not yet supported.");
+        }
+
+        // STEP 2A #2 - baseline (Original*) normalized the same way as the live/submitted values,
+        // so all three are compared on equal terms.
+        var baselineTitle = string.IsNullOrWhiteSpace(request.OriginalTitle) ? null : request.OriginalTitle.Trim();
+        var baselineTitleType = string.IsNullOrWhiteSpace(request.OriginalTitleType) ? null : request.OriginalTitleType.Trim();
+        var baselinePlan = AggregateDistinctCsv([request.OriginalPlan]);
+        var baselineBlock = AggregateDistinctCsv([request.OriginalBlock]);
+        var baselineLot = AggregateDistinctCsv([request.OriginalLot]);
+        var baselineTitleSequence = string.IsNullOrWhiteSpace(request.OriginalTitleSequence) ? null : request.OriginalTitleSequence.Trim();
+
+        var titleEdited = !string.Equals(newTitle, baselineTitle, StringComparison.Ordinal);
+        var titleTypeEdited = !string.Equals(newTitleType?.ToString(), baselineTitleType, StringComparison.Ordinal);
+        var planEdited = !string.Equals(newPlan, baselinePlan, StringComparison.Ordinal);
+        var blockEdited = !string.Equals(newBlock, baselineBlock, StringComparison.Ordinal);
+        var lotEdited = !string.Equals(newLot, baselineLot, StringComparison.Ordinal);
+        var titleSequenceEdited = !string.Equals(newTitleSequence, baselineTitleSequence, StringComparison.Ordinal);
+
+        // STEP 3A (2026-12-22, Correct Logical Title Sequence Retrieval and Save Behaviour) -
+        // TitleSequenceRetrievalToken is the actual proof that a submitted Title Sequence came
+        // from an explicit Retrieve/Select action, since a plain submitted-vs-baseline text
+        // comparison cannot distinguish "the user never touched this field" from "the user
+        // explicitly re-retrieved/re-selected a value that happens to equal what was already
+        // displayed" (Section 4). When present, the token is matched against: the SAME member
+        // set being saved; the user performing this Save; the CURRENT identity actually being
+        // persisted (the NEW Title/TitleType if those are also changing in this Save - this is
+        // what allows Section 2's "corrected identity + new sequence together" case instead of
+        // Step 3's old blanket rejection); and the submitted Title Sequence value itself. Any
+        // mismatch means the token does not actually vouch for what is being saved, so it is
+        // rejected outright rather than silently falling back to the no-token path.
+        var hasRetrievalToken = !string.IsNullOrWhiteSpace(request.TitleSequenceRetrievalToken);
+        var titleSequenceConfirmedByToken = false;
+
+        if (hasRetrievalToken)
+        {
+            var tokenContext = UnprotectRetrievalContext(request.TitleSequenceRetrievalToken!);
+
+            if (tokenContext.Sequence == null)
+            {
+                throw new BusinessValidationException("Please select a Title Sequence from the retrieved candidates before saving.");
+            }
+
+            var tokenMemberIds = new HashSet<int>(tokenContext.MemberRecordIds);
+            if (tokenContext.MemberRecordIds.Count == 0 || !tokenMemberIds.SetEquals(serverIds))
+            {
+                throw new BusinessValidationException("Your Title Sequence retrieval no longer matches this Title Record's membership. Please retrieve it again.");
+            }
+
+            if (tokenContext.UserId != _currentUserService.UserId)
+            {
+                throw new BusinessValidationException("Your Title Sequence retrieval could not be verified. Please retrieve it again.");
+            }
+
+            // STEP 11C.1 - validated against `effectiveRdCode`, the RD Code actually being
+            // persisted by THIS Save (an explicit parameter - see this method's own leading
+            // comment), not a live tracked-entity read.
+            if (!string.Equals(tokenContext.RdCode, effectiveRdCode, StringComparison.Ordinal))
+            {
+                throw new BusinessValidationException("RD Code has changed since this Title Sequence was retrieved. Please retrieve it again.");
+            }
+
+            var confirmedTitle = newTitle ?? string.Empty;
+            var confirmedTitleType = newTitleType?.ToString() ?? string.Empty;
+            if (!string.Equals(tokenContext.Title, confirmedTitle, StringComparison.Ordinal)
+                || !string.Equals(tokenContext.TitleType, confirmedTitleType, StringComparison.Ordinal))
+            {
+                throw new BusinessValidationException("Title Number or Title Type has changed since this Title Sequence was retrieved. Please retrieve it again for the new identity.");
+            }
+
+            if (!string.Equals(tokenContext.Sequence, newTitleSequence, StringComparison.Ordinal))
+            {
+                throw new BusinessValidationException("The submitted Title Sequence does not match what was retrieved. Please retrieve or select it again.");
+            }
+
+            titleSequenceConfirmedByToken = true;
+        }
+
+        // A submitted Title Sequence that differs from the baseline with no retrieval token
+        // cannot have come from a genuine Retrieve/Select - reject it outright rather than
+        // silently applying unproven text. Clearing the field (submitting blank) needs no proof
+        // and is handled generically below, same as every other field.
+        if (!titleSequenceConfirmedByToken && titleSequenceEdited && newTitleSequence != null)
+        {
+            throw new BusinessValidationException("Title Sequence can only be changed via Retrieve or the Repeating Title Number picker.");
+        }
+
+        // Genuine concurrency protection (Step 2A's pattern) must still apply independently of
+        // the token's own identity-matching job above - a token only proves THIS request's
+        // retrieval was genuine, not that nobody else already changed the live value since this
+        // user's baseline was captured.
+        var titleSequenceEffectivelyEdited = titleSequenceEdited || titleSequenceConfirmedByToken;
+
+        var titleDrifted = !string.Equals(baselineTitle, serverCluster.Title, StringComparison.Ordinal);
+        var titleTypeDrifted = !serverCluster.HasTitleTypeConflict && !string.Equals(baselineTitleType, serverCluster.TitleType, StringComparison.Ordinal);
+        var planDrifted = !string.Equals(baselinePlan, serverCluster.Plan, StringComparison.Ordinal);
+        var blockDrifted = !string.Equals(baselineBlock, serverCluster.Block, StringComparison.Ordinal);
+        var lotDrifted = !string.Equals(baselineLot, serverCluster.Lot, StringComparison.Ordinal);
+        var titleSequenceDrifted = !serverCluster.HasTitleSequenceConflict && !string.Equals(baselineTitleSequence, serverCluster.TitleSequence, StringComparison.Ordinal);
+
+        if ((titleEdited && titleDrifted) || (titleTypeEdited && titleTypeDrifted) || (planEdited && planDrifted) || (blockEdited && blockDrifted) || (lotEdited && lotDrifted) || (titleSequenceEffectivelyEdited && titleSequenceDrifted))
+        {
+            throw new ConflictException("One or more fields you edited were changed by another user since this record was opened. Please refresh and try again.");
+        }
+
+        var titleChanged = titleEdited;
+        var titleTypeChanged = titleTypeEdited;
+        var planChanged = planEdited;
+        var blockChanged = blockEdited;
+        var lotChanged = lotEdited;
+
+        // STEP 11C.1 - RD Code is part of the Title Sequence's own bound identity (see
+        // TitleSequenceRetrievalContext.RdCode and the token check just above) exactly the same
+        // way Title/TitleType are - a Title Sequence retrieved under the OLD RD Code must never
+        // silently survive onto a Save that corrects RD Code, even when this cluster's own Title/
+        // TitleType/Plan/Block/Lot are left completely untouched. Compared against the EXPLICIT
+        // originalRdCode/effectiveRdCode parameters (never a live tracked-entity read - see this
+        // method's own leading comment), so a caller's own mutation ordering can never hide this.
+        var rdCodeChanged = !string.Equals(originalRdCode, effectiveRdCode, StringComparison.Ordinal);
+        var identityChanging = titleChanged || titleTypeChanged || rdCodeChanged;
+
+        // STEP 3A Section 5 - a Title Sequence retrieved for the OLD Title Number/Title Type must
+        // never survive onto a NEW one. Without a fresh token proving THIS identity change, any
+        // already-persisted sequence is cleared rather than carried forward (so it can never
+        // reach Ready for Migration stale) - this applies whether the user left the field exactly
+        // as displayed or it was never touched at all, since either way nothing proves it is
+        // still valid for the new identity. A fresh token (Section 2) overrides this entirely:
+        // the new sequence has already been proven to belong to the new identity above. STEP 11C.1
+        // extends this same rule to a RD Code correction (rdCodeChanged, above).
+        var titleSequenceAutoCleared = identityChanging && !titleSequenceConfirmedByToken && !string.IsNullOrWhiteSpace(serverCluster.TitleSequence);
+        if (titleSequenceAutoCleared)
+        {
+            newTitleSequence = null;
+        }
+
+        var titleSequenceChanged = titleSequenceConfirmedByToken || titleSequenceEdited || titleSequenceAutoCleared;
+
+        if (!titleChanged && !titleTypeChanged && !planChanged && !blockChanged && !lotChanged && !titleSequenceChanged)
+        {
+            return new LogicalTitleRecordSaveResult(Array.Empty<int>(), false, false, false, false, false, false);
+        }
+
+        // STEP 4 (2026-12-22, Consolidated Title Record Action History) - captured BEFORE any
+        // mutation below, per member, ONLY for Title Sequence: Title/TitleType/Plan/Block/Lot are
+        // always written identically to every member (never redistributed - see this method's own
+        // leading Step 2/2A comment), so the request's own Original* baseline is already an
+        // accurate "before" for those fields (Section 4 - aggregate before/after is fine there).
+        // Title Sequence is different: within one cluster, members can disagree at the PHYSICAL
+        // level even though the baseline's own aggregate display does not (Step 3's "0/1 distinct
+        // populated value" merge rule - see BuildLogicalTitleRecords' own comment) - a member whose
+        // own value silently changes (e.g. blank -> the value another member already had) must
+        // still be captured even when the aggregate before/after pair looks unchanged (Step 4
+        // Section 5's explicit special scenario).
+        var originalTitleSequenceByMemberId = members.ToDictionary(m => m.Id, m => m.TitleSequence);
+
+        AddFieldChange(changeDescriptions, $"{label} - Title Number", baselineTitle, newTitle);
+        AddFieldChange(changeDescriptions, $"{label} - Title Type", baselineTitleType, newTitleType?.ToString());
+        AddFieldChange(changeDescriptions, $"{label} - Plan Number", baselinePlan, newPlan);
+        AddFieldChange(changeDescriptions, $"{label} - Block Number", baselineBlock, newBlock);
+        AddFieldChange(changeDescriptions, $"{label} - Lot Number", baselineLot, newLot);
+
+        if (titleSequenceChanged)
+        {
+            // Only members whose OWN physical value actually differs from what is about to be
+            // written are real changes - grouped by their own distinct original value, so a
+            // uniform change (the common case - every touched member started from the same value,
+            // usually all blank) still produces ONE clean line (Section 4 - "do not duplicate
+            // identical logical field-change descriptions"), while a genuinely mixed case (Section
+            // 5's special scenario) produces one line PER distinct original value, each naming the
+            // actual physical Request Number(s) it applies to - never relying solely on the
+            // aggregate before/after pair, which can be identical in exactly that scenario.
+            var actuallyChangedGroups = members
+                .Where(m => !string.Equals(originalTitleSequenceByMemberId[m.Id], newTitleSequence, StringComparison.Ordinal))
+                .GroupBy(m => originalTitleSequenceByMemberId[m.Id], StringComparer.Ordinal)
+                .ToList();
+
+            if (actuallyChangedGroups.Count == 1)
+            {
+                AddFieldChange(changeDescriptions, $"{label} - Title Sequence", actuallyChangedGroups[0].Key, newTitleSequence);
+            }
+            else
+            {
+                foreach (var memberGroup in actuallyChangedGroups)
+                {
+                    var requestNumbers = string.Join(", ", memberGroup.Select(m => m.RequestNumber));
+                    AddFieldChange(changeDescriptions, $"{label} - Title Sequence [Request {requestNumbers}]", memberGroup.Key, newTitleSequence);
+                }
+            }
+        }
+
+        foreach (var member in members)
+        {
+            if (titleChanged)
+            {
+                member.Title = newTitle;
+            }
+
+            if (titleTypeChanged)
+            {
+                member.TitleType = newTitleType;
+            }
+
+            if (planChanged)
+            {
+                member.Plan = newPlan;
+            }
+
+            if (blockChanged)
+            {
+                member.Block = newBlock;
+            }
+
+            if (lotChanged)
+            {
+                member.Lot = newLot;
+            }
+
+            if (titleSequenceChanged)
+            {
+                member.TitleSequence = newTitleSequence;
+            }
+        }
+
+        return new LogicalTitleRecordSaveResult(members.Select(m => m.Id).ToArray(), titleChanged, titleTypeChanged, planChanged, blockChanged, lotChanged, titleSequenceChanged);
+    }
+
+    // STEP 11C (2026-12-22, Unified Manual Validation Save and Transaction Integration) - combines
+    // General Information (RD Code/Entry Number) editing, one or more logical Title Record edits
+    // (reusing ApplyLogicalTitleRecordChanges verbatim - STEP 4), Supporting Document Type/rename
+    // corrections (reusing ApplyDocumentTypeChanges/ApplyDocumentRenames verbatim), and ONE combined
+    // Action History entry into a SINGLE atomic Save. As of STEP 11D/11E (2026-12-23), this is the
+    // live, production Save path: exposed on IManualValidationService, called by the controller's
+    // SaveUnified action, and the only Save the Details page's JS calls. The older per-physical-row
+    // SaveAsync/Save action remain on the controller/service for backward compatibility (Step 11G
+    // confirmed they still have no other caller), but are no longer reachable from this page.
+    //
+    // Unlike a live re-cluster (re-validating the client's own remembered MemberRecordIds against a
+    // freshly recomputed grouping), this method instead validates every submitted logical cluster's own
+    // MemberRecordIds against the STEP 11B editing snapshot's protected LogicalRecordMemberIdGroups
+    // baseline - the authoritative "what this edit session actually started from" - never a live
+    // re-cluster, so a Title edit submitted for one logical cluster in this SAME batch can never
+    // retroactively change which members another cluster submitted in the same batch is allowed to
+    // target. Every submitted cluster's MemberRecordIds must exactly (HashSet.SetEquals) match
+    // exactly one snapshot-protected group; anything else - a duplicate target, a partial/overlapping
+    // set, or a set matching no snapshot group at all - is rejected before ANY cluster is applied
+    // (validate-all-then-apply-all), so a Save is never left half-applied by a later cluster's own
+    // rejection.
+    //
+    // General Information (RD Code/Entry Number/RD Name) is written to every group member FIRST,
+    // before any logical Title Record cluster is processed.
+    //
+    // STEP 11C.1 (2026-12-22, Unified Save Final Backend Safeguards) - CORRECTED: identity-change
+    // detection for Title Sequence auto-clear purposes no longer relies on `anchor` being the same
+    // tracked entity instance as its own row inside `group` (the STEP 11C approach, which depended
+    // on mutation ORDERING - mutate `anchor.RdCode` before Title processing so a later read would
+    // "see" the new value). That was flagged as fragile/hiding the original RD Code change. Instead,
+    // `originalRdCode` (the snapshot-protected baseline, captured once below, BEFORE any mutation)
+    // and `newRdCode` (the value actually being persisted this Save) are both passed as EXPLICIT
+    // parameters into ApplyLogicalTitleRecordChanges, which never infers an identity change from a
+    // live tracked-entity read.
+    //
+    // Section 5 - a corrected destination that collides with an already-existing, UNRELATED eligible
+    // group is a flagged business decision, not something this method silently resolves - this
+    // method's behaviour is to REJECT such a Save outright with a clear BusinessValidationException
+    // rather than silently merging the two groups. Automatic consolidation remains a separate,
+    // future business decision. This check now runs strictly AFTER both the original and (if
+    // applicable) destination identity locks are held, below, so it can never go stale before commit.
+    //
+    // Database transaction/concurrency (Section 1): gated on Database.IsSqlServer() - the same
+    // precedent ApplicationDbContext.SetSessionContextAsync already established for SQL-Server-only
+    // syntax, so this exact code path runs unchanged (as a correctly-skipped no-op) against EF Core's
+    // InMemory/SQLite providers in every harness in this file. Under SQL Server:
+    //   - A `SELECT COUNT_BIG(*) ... WITH (UPDLOCK, HOLDLOCK) WHERE <full group eligibility
+    //     predicate>` is used, not a `TOP (1)` lock - `TOP (1)` only locks ONE arbitrary matching
+    //     row, not every row matching the predicate, and does not reliably protect the predicate's
+    //     own "gap" against a concurrent phantom insert. COUNT_BIG(*) forces a scan/lock of every
+    //     row the predicate matches, a standard SQL Server pattern for serializable predicate
+    //     protection. No composite index exists on (RdCode, EntryNumberRange) today - without one,
+    //     SQL Server will likely escalate to a broader lock under this pattern, which is heavier but
+    //     still correctly blocks phantoms; adding that index is a recommended follow-up performance
+    //     improvement, not a blocking defect.
+    //   - A snapshot whose ORIGINAL RdCode/EntryNumberRange is blank (e.g. a TargetRdNotIdentified
+    //     record) is never a shared-identity group - GetEntryNumberGroupAsync's own "blank key - never
+    //     groups" rule - so it is locked by `WHERE Id = {anchorId}` instead of the identity predicate.
+    //   - When General Information is changing (`destinationChanged`), the DESTINATION identity is
+    //     ALSO locked (when non-blank), so a concurrent Save cannot slip a colliding row into the
+    //     destination between this check and commit. Both locks are acquired in a single, canonical,
+    //     deterministic order (sorted lock keys, never submission order) so two concurrent Saves that
+    //     "swap" the same two identities can never deadlock by acquiring in opposite orders.
+    //   - Once locks are held, `_context.ChangeTracker.Clear()` detaches every pre-lock tracked
+    //     entity (including `anchor`) so the mandated re-validation/re-fetch below is a genuinely
+    //     fresh, lock-protected read, never a cached pre-lock value.
+    //   - The snapshot/membership/lock validation is then re-run a second time while holding the
+    //     lock(s) - closing the window between this method's FIRST validation and the lock actually
+    //     being acquired - before any mutation below is applied.
+    //   - Execution strategy: confirmed (ServiceCollectionExtensions.cs) that EnableRetryOnFailure is
+    //     NOT configured for this DbContext, so no retrying execution strategy is in play today and
+    //     this manual BeginTransactionAsync/CommitAsync/RollbackAsync code is not currently subject to
+    //     the "user-initiated transactions aren't supported with a retrying execution strategy"
+    //     restriction. If retries are ever enabled in the future, this method's manual transaction
+    //     handling would need to move inside `Database.CreateExecutionStrategy().ExecuteAsync(...)` -
+    //     flagged here as a forward-looking note, not applied now to avoid combining an untested
+    //     wrapping with a manually-scoped transaction that doesn't need it today.
+    // No SQL Server instance was available in this environment to verify the real lock-contention
+    // BEHAVIOUR end-to-end (acquisition order under genuine concurrent load, actual deadlock
+    // avoidance, actual phantom-insert blocking) - flagged as an outstanding, unverified requirement;
+    // the code itself compiles and is exercised here only under EF Core InMemory/SQLite, where the
+    // whole locking block above is a no-op by design.
+    public async Task<ManualValidationUnifiedSaveResult> SaveManualValidationUnifiedAsync(
+        ManualValidationUnifiedSaveRequestDto request,
+        CancellationToken cancellationToken = default)
+    {
+        var anchor = await GetActiveRecordAsync(request.AnchorRecordId, cancellationToken);
+        EnsureNotLockedByAnotherUser(anchor);
+
+        var snapshot = await ValidateWholeGroupEditingSnapshotAsync(request.AnchorRecordId, request.EditingSnapshotToken, cancellationToken);
+        EnsureEditingSnapshotValid(snapshot);
+
+        // The snapshot's OWN original identity - never the anchor's current, possibly-about-to-be-
+        // corrected RdCode/EntryNumberRange - is what this Save's row-range lock, the Title Sequence
+        // identity-change comparison, and the destination-collision check below are all scoped to;
+        // this is the exact same group the snapshot already proved is still intact.
+        var originalRdCode = snapshot.RdCode ?? string.Empty;
+        var originalEntryNumberRange = snapshot.EntryNumberRange ?? string.Empty;
+        var newRdCode = request.RdCode?.Trim() ?? string.Empty;
+        var newEntryNumberRange = request.EntryNumbersCsv?.Trim() ?? string.Empty;
+        var destinationChanged = !string.Equals(newRdCode, originalRdCode, StringComparison.Ordinal)
+            || !string.Equals(newEntryNumberRange, originalEntryNumberRange, StringComparison.Ordinal);
+
+        IDbContextTransaction? transaction = null;
+        var committed = false;
+        var renamesToRollBack = new List<(string NewPath, string OriginalPath)>();
+        string remarks;
+
+        try
+        {
+            if (_context.Database.IsSqlServer())
+            {
+                transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+
+                var readyForMigrationDisplay = StatusDisplay.ManualValidationStatusToDisplay(ManualValidationStatus.ReadyForMigration.ToString());
+                var lockTargets = new List<(string SortKey, Func<Task> AcquireAsync)>();
+
+                var originalIsBlank = string.IsNullOrWhiteSpace(originalRdCode) || string.IsNullOrWhiteSpace(originalEntryNumberRange);
+                if (originalIsBlank)
+                {
+                    var anchorId = request.AnchorRecordId;
+                    lockTargets.Add(($"ID:{anchorId:D19}", () => _context.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT COUNT_BIG(*) FROM ManualValidationRequests WITH (UPDLOCK, HOLDLOCK) WHERE Id = {anchorId}",
+                        cancellationToken)));
+                }
+                else
+                {
+                    lockTargets.Add(($"RD:{originalRdCode}|EN:{originalEntryNumberRange}", () => _context.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT COUNT_BIG(*) FROM ManualValidationRequests WITH (UPDLOCK, HOLDLOCK) WHERE MigratedAt IS NULL AND Status <> {readyForMigrationDisplay} AND RdCode = {originalRdCode} AND EntryNumberRange = {originalEntryNumberRange}",
+                        cancellationToken)));
+                }
+
+                var destinationIsBlank = string.IsNullOrWhiteSpace(newRdCode) || string.IsNullOrWhiteSpace(newEntryNumberRange);
+                if (destinationChanged && !destinationIsBlank)
+                {
+                    lockTargets.Add(($"RD:{newRdCode}|EN:{newEntryNumberRange}", () => _context.Database.ExecuteSqlInterpolatedAsync(
+                        $"SELECT COUNT_BIG(*) FROM ManualValidationRequests WITH (UPDLOCK, HOLDLOCK) WHERE MigratedAt IS NULL AND Status <> {readyForMigrationDisplay} AND RdCode = {newRdCode} AND EntryNumberRange = {newEntryNumberRange}",
+                        cancellationToken)));
+                }
+
+                // Canonical, globally-consistent lock ACQUISITION order (never submission order) - a
+                // concurrent Save "swapping" the same two identities in opposite directions can then
+                // never deadlock, since both transactions always take these same two locks in the
+                // same order.
+                foreach (var target in lockTargets.OrderBy(t => t.SortKey, StringComparer.Ordinal))
+                {
+                    await target.AcquireAsync();
+                }
+
+                // The lock(s) above are now held, but this DbContext may still hold pre-lock tracked
+                // entities (including `anchor` itself) with values read before any lock existed -
+                // clearing the tracker forces every read from this point on to be a genuinely fresh,
+                // lock-protected read, never a cached pre-lock value.
+                _context.ChangeTracker.Clear();
+                anchor = await GetActiveRecordAsync(request.AnchorRecordId, cancellationToken);
+                EnsureNotLockedByAnotherUser(anchor);
+
+                // Re-validate inside the now-acquired lock window - something may have changed in the
+                // gap between this method's FIRST validation, above, and the lock actually being held.
+                snapshot = await ValidateWholeGroupEditingSnapshotAsync(request.AnchorRecordId, request.EditingSnapshotToken, cancellationToken);
+                EnsureEditingSnapshotValid(snapshot);
+            }
+
+            var group = await GetEntryNumberGroupAsync(anchor, cancellationToken);
+            var groupIds = group.Select(r => r.Id).ToHashSet();
+
+            // Section 5 - runs AFTER both locks (above) are held and AFTER the re-validated,
+            // lock-protected group fetch above, so this check itself can never go stale before
+            // commit.
+            if (destinationChanged && !string.IsNullOrWhiteSpace(newRdCode) && !string.IsNullOrWhiteSpace(newEntryNumberRange))
+            {
+                var destinationGroup = await GetGroupByIdentityAsync(newRdCode, newEntryNumberRange, cancellationToken);
+                if (destinationGroup.Any(r => !groupIds.Contains(r.Id)))
+                {
+                    throw new BusinessValidationException(
+                        $"RD Code '{newRdCode}' and Entry Number '{newEntryNumberRange}' already has other, unrelated Manual Validation submissions. Merging into an existing group is not yet supported and requires a business decision.");
+                }
+            }
+
+            // Section 3 - physical member-level audit traceability: snapshot every group member's
+            // relevant physical scalar fields BEFORE any mutation below, diffed against the same
+            // snapshot taken AFTER all mutations (General Information, Title Record, and the
+            // RdCode/RdName/MissingFieldsCsv housekeeping below) to produce member-level
+            // OldValuesJson/NewValuesJson. Deliberately scoped to physical-row scalar fields only -
+            // Supporting Document changes remain covered by the existing textual Remarks only, same
+            // as STEP 11C shipped it.
+            var beforeAudit = CaptureMemberAuditFields(group);
+
+            var commonChanges = new List<string>();
+            var newRdName = string.IsNullOrWhiteSpace(newRdCode)
+                ? null
+                : await _context.CodeLookups.AsNoTracking()
+                    .Where(c => c.LookupType == CodeLookupTypes.RegistryOffice && c.Code == newRdCode)
+                    .Select(c => c.Name)
+                    .FirstOrDefaultAsync(cancellationToken);
+
+            var preEditRdCode = anchor.RdCode;
+            var preEditEntryNumberRange = anchor.EntryNumberRange;
+
+            foreach (var r in group)
+            {
+                r.RdCode = newRdCode;
+                r.EntryNumberRange = newEntryNumberRange;
+                r.RdName = newRdName;
+            }
+
+            AddFieldChange(commonChanges, "RD Code", preEditRdCode, newRdCode);
+            AddFieldChange(commonChanges, "Entry Number", preEditEntryNumberRange, newEntryNumberRange);
+
+            if (anchor.Status == ManualValidationStatus.TargetRdNotIdentified && !string.IsNullOrWhiteSpace(newRdCode))
+            {
+                var originalStatus = anchor.Status;
+                anchor.Status = ManualValidationStatus.IncompleteExtraction;
+                AddFieldChange(commonChanges, "Status", originalStatus.ToString(), anchor.Status.ToString());
+            }
+
+
+            // Every submitted logical cluster's MemberRecordIds is matched against the SNAPSHOT's
+            // own protected LogicalRecordMemberIdGroups baseline - see this method's own leading
+            // comment. snapshotIndex (not submission order) also becomes this cluster's stable
+            // "Title Record N" Action History label, matching the ordering the user actually saw
+            // when the snapshot was issued, regardless of the order clusters happen to be submitted
+            // in or how a concurrent edit elsewhere might otherwise reshuffle a live re-cluster.
+            var snapshotGroups = snapshot.LogicalRecordMemberIdGroups
+                .Select(g => new HashSet<int>(g))
+                .ToList();
+            var usedSnapshotGroupIndices = new HashSet<int>();
+            var matchedClusters = new List<(int SnapshotIndex, ManualValidationLogicalTitleRecordSaveRequestDto Request)>();
+
+            foreach (var logicalRequest in request.LogicalTitleRecords)
+            {
+                var submitted = new HashSet<int>(logicalRequest.MemberRecordIds);
+                var snapshotIndex = snapshotGroups.FindIndex(g => g.SetEquals(submitted));
+                if (submitted.Count == 0 || snapshotIndex < 0)
+                {
+                    throw new ConflictException("This Title Record's group membership no longer matches what was opened. Please refresh and try again.");
+                }
+
+                if (!usedSnapshotGroupIndices.Add(snapshotIndex))
+                {
+                    throw new BusinessValidationException("The same Title Record was submitted more than once in this Save.");
+                }
+
+                matchedClusters.Add((snapshotIndex, logicalRequest));
+            }
+
+            var logicalChanges = new List<string>();
+            foreach (var (snapshotIndex, logicalRequest) in matchedClusters.OrderBy(x => x.SnapshotIndex))
+            {
+                var memberIds = snapshotGroups[snapshotIndex];
+                var liveMembers = group.Where(r => memberIds.Contains(r.Id)).ToList();
+                // Built directly from this Save's own snapshot-validated member set - sidesteps a
+                // live BuildLogicalTitleRecords re-cluster entirely (see this method's own leading
+                // comment), so a Title edit elsewhere in this same batch can never shift which
+                // members THIS cluster's own drift/conflict comparison is based on.
+                var serverCluster = BuildOneLogicalTitleRecord(liveMembers);
+                var label = $"Title Record {snapshotIndex + 1}";
+
+                // The PROTECTED original RD Code (from the snapshot baseline captured before this
+                // Save began, never a live tracked-entity read) versus the RD Code actually being
+                // persisted this Save - see ApplyLogicalTitleRecordChanges's own updated signature
+                // comment. This is what correctly detects "RD Code changed" for Title Sequence
+                // auto-clear purposes even when the tracked anchor's RdCode has already been mutated
+                // above, and even when Title/TitleType themselves are unchanged for this cluster.
+                ApplyLogicalTitleRecordChanges(group, serverCluster, logicalRequest, label, logicalChanges, originalRdCode, newRdCode ?? string.Empty);
+            }
+
+            var displayName = await _currentUserService.GetDisplayNameAsync(cancellationToken);
+            foreach (var r in group)
+            {
+                r.MissingFieldsCsv = string.Join(',', ComputeMissingFields(r));
+                r.UpdatedByUserId = _currentUserService.UserId;
+                r.UpdatedByUsername = displayName;
+                r.UpdatedAt = DateTime.UtcNow;
+            }
+
+            // Supporting Document Type/rename corrections - reused completely unchanged from
+            // production SaveAsync (same combined pre-Save snapshot, same rollback bookkeeping).
+            var changeDescriptionsByRecordId = new Dictionary<int, List<string>>();
+            var touchedRecordIds = new HashSet<int>();
+            var combined = BuildCombinedDocuments(group);
+
+            if (!string.IsNullOrWhiteSpace(request.DocumentChangesJson))
+            {
+                var documentChanges = (JsonSerializer.Deserialize<List<DocumentChangeItemDto>>(request.DocumentChangesJson, JsonOptions) ?? [])
+                    .Where(c => c.Index > 0 && !string.IsNullOrWhiteSpace(c.Code) && !string.IsNullOrWhiteSpace(c.Name))
+                    .ToList();
+
+                if (documentChanges.Count > 0)
+                {
+                    ApplyDocumentTypeChanges(anchor, group, combined, documentChanges, renamesToRollBack, changeDescriptionsByRecordId, touchedRecordIds);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.DocumentRenamesJson))
+            {
+                var documentRenames = (JsonSerializer.Deserialize<List<DocumentRenameItemDto>>(request.DocumentRenamesJson, JsonOptions) ?? [])
+                    .Where(c => c.Index > 0 && !string.IsNullOrWhiteSpace(c.FileName))
+                    .ToList();
+
+                if (documentRenames.Count > 0)
+                {
+                    ApplyDocumentRenames(group, combined, documentRenames, changeDescriptionsByRecordId, touchedRecordIds);
+                }
+            }
+
+            // ONE combined RecordHistory row for the whole Save - common (General Information)
+            // changes first, then every logical Title Record's own changes (stable snapshot order),
+            // then every physical member's own Supporting Document changes (ascending Id) - same
+            // "common first, then per-row in ascending Id order" convention production SaveAsync's
+            // own Remarks assembly already uses.
+            var combinedChanges = new List<string>(commonChanges);
+            combinedChanges.AddRange(logicalChanges);
+            foreach (var r in group)
+            {
+                if (changeDescriptionsByRecordId.TryGetValue(r.Id, out var list))
+                {
+                    combinedChanges.AddRange(list);
+                }
+            }
+
+            // Section 3 - the AFTER half of the member-level audit diff, taken once every mutation
+            // above (General Information, Title Record, MissingFieldsCsv housekeeping) has been
+            // applied but BEFORE SaveChangesAsync, then diffed against `beforeAudit` captured above.
+            // Never includes TitleSequenceRetrievalToken/EditingSnapshotToken values - those aren't
+            // part of the diffed scalar field set at all.
+            var afterAudit = CaptureMemberAuditFields(group);
+            var (oldValuesJson, newValuesJson) = BuildMemberAuditDiff(beforeAudit, afterAudit);
+
+            remarks = BuildChangeRemarks(combinedChanges);
+            _context.RecordHistory.Add(new RecordHistory
+            {
+                TableName = RecordHistoryTables.ManualValidationRequests,
+                RecordId = anchor.Id,
+                RefNo = anchor.RequestNumber,
+                Action = RemarkAction.Saved.ToString(),
+                Remarks = remarks,
+                OldValuesJson = oldValuesJson,
+                NewValuesJson = newValuesJson,
+                ByUserId = _currentUserService.UserId,
+                ByUsername = displayName ?? "system",
+                CreatedAt = DateTime.UtcNow,
+            });
+
+            await _context.SaveChangesAsync(cancellationToken);
+
+            if (transaction != null)
+            {
+                await transaction.CommitAsync(cancellationToken);
+            }
+
+            // Section 4 - once SaveChangesAsync and (if applicable) the transaction commit above have
+            // both succeeded, the Save itself is DONE and irreversible from here on - this flag is
+            // what tells the catch block below never to attempt a rollback of an already-committed
+            // transaction.
+            committed = true;
+        }
+        catch
+        {
+            // Section 4 - each rollback attempt is isolated in its own try/catch so a failure
+            // restoring one file can never mask the ORIGINAL failure reason, and every failed path is
+            // collected so it can be reported rather than silently dropped.
+            var failedRollbackPaths = new List<string>();
+            foreach (var rollback in renamesToRollBack)
+            {
+                try
+                {
+                    if (System.IO.File.Exists(rollback.NewPath))
+                    {
+                        System.IO.File.Move(rollback.NewPath, rollback.OriginalPath);
+                    }
+                }
+                catch (Exception rollbackEx)
+                {
+                    _logger.LogError(rollbackEx,
+                        "Failed to roll back renamed Manual Validation supporting document file {NewPath} to {OriginalPath} after a failed unified Save.",
+                        rollback.NewPath, rollback.OriginalPath);
+                    failedRollbackPaths.Add(rollback.OriginalPath);
+                }
+            }
+
+            // Section 4 - EF Core does NOT automatically revert in-memory property mutations on a
+            // failed SaveChangesAsync; without this, a caller that reuses this same service/DbContext
+            // instance for a later, unrelated Save could silently carry this failed attempt's stale,
+            // partially-applied mutations into that later SaveChangesAsync call.
+            _context.ChangeTracker.Clear();
+
+            if (transaction != null && !committed)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+            }
+
+            if (failedRollbackPaths.Count > 0)
+            {
+                throw new BusinessValidationException(
+                    $"The Save failed and no changes were committed to the database, but the following supporting document file(s) could not be restored to their original name/location and require manual cleanup: {string.Join(", ", failedRollbackPaths)}.");
+            }
+
+            throw;
+        }
+        finally
+        {
+            if (transaction != null)
+            {
+                await transaction.DisposeAsync();
+            }
+        }
+
+        // Section 4/6 - everything from here on only runs after a fully committed Save (the inner
+        // try/catch above either returned normally with `committed == true`, or threw and this line
+        // is never reached). There is nothing left to roll back - the transaction, if any, is already
+        // committed and disposed above - so a failure in this stage is a RESPONSE-GENERATION failure
+        // only, never mistakenly reported as the Save itself having failed/rolled back.
+        //
+        // Section 6 - reuses MintEditingSnapshot directly against this SAME freshly-fetched
+        // `refreshedGroup`, rather than calling CreateWholeGroupEditingSnapshotAsync (which would
+        // issue its own, separate query), so the refreshed Detail model, the refreshed
+        // LogicalTitleRecords, and the new snapshot's own protected membership are all guaranteed to
+        // describe the exact same committed state - none of the three can race a concurrent insert
+        // relative to one another.
+        try
+        {
+            var refreshedGroup = await GetEntryNumberGroupAsync(anchor, cancellationToken);
+            var detail = MapToDetail(anchor, refreshedGroup);
+            var refreshedLogicalRecords = BuildLogicalTitleRecords(refreshedGroup);
+            var newSnapshot = MintEditingSnapshot(anchor, refreshedGroup);
+
+            return new ManualValidationUnifiedSaveResult(detail, refreshedLogicalRecords, newSnapshot, remarks);
+        }
+        catch (Exception ex)
+        {
+            throw new BusinessValidationException(
+                $"The Save completed successfully and your changes were committed to the database, but preparing the refreshed response failed: {ex.Message}. Please refresh the page to see your saved changes.");
+        }
+    }
+
+    // Section 3 - the scalar, physical-row fields a member-level audit diff is computed over. Never
+    // includes TitleSequenceRetrievalToken/EditingSnapshotToken or any other protected editing token.
+    private sealed record ManualValidationMemberAuditFields(
+        string? Title,
+        string? TitleType,
+        string? Plan,
+        string? Block,
+        string? Lot,
+        string? TitleSequence,
+        string? RdCode,
+        string? EntryNumberRange,
+        string? RdName);
+
+    private static Dictionary<int, ManualValidationMemberAuditFields> CaptureMemberAuditFields(List<ManualValidationRequest> group) =>
+        group.ToDictionary(r => r.Id, r => new ManualValidationMemberAuditFields(
+            r.Title, r.TitleType?.ToString(), r.Plan, r.Block, r.Lot, r.TitleSequence, r.RdCode, r.EntryNumberRange, r.RdName));
+
+    // Section 3 - diffs a per-member BEFORE/AFTER audit snapshot and serializes only the records and
+    // fields that actually changed into compact JSON arrays (e.g. [{"recordId":101,"plan":"100"}] /
+    // [{"recordId":101,"plan":"100, 300"}]), scoped to physical-row scalar fields only. Returns
+    // (null, null) when nothing in this diffed field set changed for any member - RecordHistory's own
+    // OldValuesJson/NewValuesJson columns have no HasMaxLength configured (confirmed via
+    // RecordHistoryConfiguration.cs - unbounded nvarchar(max)), so no truncation risk exists here.
+    private static (string? OldValuesJson, string? NewValuesJson) BuildMemberAuditDiff(
+        Dictionary<int, ManualValidationMemberAuditFields> before,
+        Dictionary<int, ManualValidationMemberAuditFields> after)
+    {
+        var oldEntries = new List<Dictionary<string, object?>>();
+        var newEntries = new List<Dictionary<string, object?>>();
+
+        foreach (var (recordId, beforeFields) in before)
+        {
+            if (!after.TryGetValue(recordId, out var afterFields))
+            {
+                continue;
+            }
+
+            var oldChanged = new Dictionary<string, object?>();
+            var newChanged = new Dictionary<string, object?>();
+
+            void Compare(string field, string? oldValue, string? newValue)
+            {
+                if (!string.Equals(oldValue, newValue, StringComparison.Ordinal))
+                {
+                    oldChanged[field] = oldValue;
+                    newChanged[field] = newValue;
+                }
+            }
+
+            Compare("title", beforeFields.Title, afterFields.Title);
+            Compare("titleType", beforeFields.TitleType, afterFields.TitleType);
+            Compare("plan", beforeFields.Plan, afterFields.Plan);
+            Compare("block", beforeFields.Block, afterFields.Block);
+            Compare("lot", beforeFields.Lot, afterFields.Lot);
+            Compare("titleSequence", beforeFields.TitleSequence, afterFields.TitleSequence);
+            Compare("rdCode", beforeFields.RdCode, afterFields.RdCode);
+            Compare("entryNumberRange", beforeFields.EntryNumberRange, afterFields.EntryNumberRange);
+            Compare("rdName", beforeFields.RdName, afterFields.RdName);
+
+            if (oldChanged.Count > 0)
+            {
+                oldChanged["recordId"] = recordId;
+                newChanged["recordId"] = recordId;
+                oldEntries.Add(oldChanged);
+                newEntries.Add(newChanged);
+            }
+        }
+
+        if (oldEntries.Count == 0)
+        {
+            return (null, null);
+        }
+
+        return (JsonSerializer.Serialize(oldEntries, JsonOptions), JsonSerializer.Serialize(newEntries, JsonOptions));
+    }
+
+    // Maps a snapshot validation failure to the same two exception types every other STEP in this
+    // file already uses for this exact distinction: an invalid/expired/tampered TOKEN is a
+    // BusinessValidationException (same convention as UnprotectRetrievalContext/
+    // UnprotectEditingSnapshotContext's own "please refresh" messages); anything else (anchor/user/
+    // membership/document-mapping/document-state mismatch) is a ConflictException, since the
+    // snapshot itself was genuine but what it describes is no longer current.
+    private static void EnsureEditingSnapshotValid(WholeGroupEditingSnapshotValidationResult snapshot)
+    {
+        if (snapshot.IsValid)
+        {
+            return;
+        }
+
+        if (snapshot.FailureReason == WholeGroupEditingSnapshotFailureReason.InvalidOrExpiredToken)
+        {
+            throw new BusinessValidationException(snapshot.Message ?? "Your editing snapshot has expired or is invalid. Please refresh and try again.");
+        }
+
+        throw new ConflictException(snapshot.Message ?? "This Entry Number group has changed since you opened it. Please refresh and try again.");
+    }
+
+    // STEP 3 (2026-12-22, Logical Title Record Identity and Title Sequence Retrieval), CORRECTED
+    // by STEP 3A (2026-12-22, Correct Logical Title Sequence Retrieval and Save Behaviour) - the
+    // consolidated-model counterpart of the old single-record Retrieve Title Sequence flow (removed
+    // in STEP 11G.1; exposed on IManualValidationService and the controller since STEP 11D/11E).
+    // Reuses the EXACT SAME external request/response contract
+    // (SdTitleSequenceRequest/SdTitleSequenceResult, TitleSequenceCandidateDto) - RD Code + Title
+    // Number + Title Type only, never Plan/Block/Lot - and performs exactly ONE external call per
+    // retrieval, for the cluster as a whole rather than once per physical member.
+    //
+    // STEP 3A Section 1 fix - Title Number and Title Type are now taken from request.Title/
+    // request.TitleType (the user's CURRENT, possibly just-edited, on-screen values), never from
+    // the server's own persisted cluster identity as Step 3 originally did - that broke the
+    // existing "edit Title Number/Type, then retrieve against the NEW value before Save" workflow.
+    // Logical MEMBERSHIP is still validated separately against the server's own persisted
+    // RdCode/EntryNumberRange group (never rediscovered from the edited Title Number) - exactly as
+    // Step 3 already did, and exactly as Section 1 requires it to continue doing.
+    //
+    // Returns the dedicated ManualValidationLogicalTitleSequenceDto carrying a minted
+    // RetrievalToken - a server-signed, time-limited context
+    // (Data Protection) binding this retrieval's member set, RdCode/Title/TitleType actually used,
+    // the resolved (or, if ambiguous, candidate) sequence(s), and the current user - which
+    // ApplyLogicalTitleRecordChanges (and, for an ambiguous result,
+    // SelectTitleSequenceForLogicalTitleRecordAsync) re-validates before trusting any
+    // submitted Title Sequence value (see ApplyLogicalTitleRecordChanges's own comment for
+    // why). Never persists anything - same non-persisting contract the old single-record
+    // Retrieve Title Sequence flow had (2026-12-18 fix, preserved here).
+    public async Task<ManualValidationLogicalTitleSequenceDto> RetrieveTitleSequenceForLogicalTitleRecordAsync(ManualValidationLogicalTitleRecordRetrieveSequenceRequestDto request, CancellationToken cancellationToken = default)
+    {
+        // STEP 11D (2026-12-23) - the protected editing context (Step 11B snapshot) is validated
+        // FIRST, as an ADDITIONAL gate alongside this method's own pre-existing live-re-cluster
+        // check just below - neither replaces the other. "Original logical membership" here means
+        // the submitted MemberRecordIds must exactly match one of the SNAPSHOT's own protected
+        // LogicalRecordMemberIdGroups baselines (the same comparison the unified Save itself makes),
+        // not merely a live re-cluster, which could itself have silently shifted since the snapshot
+        // was issued.
+        var snapshot = await ValidateWholeGroupEditingSnapshotAsync(request.AnchorRecordId, request.EditingSnapshotToken, cancellationToken);
+        EnsureEditingSnapshotValid(snapshot);
+
+        var snapshotSubmittedIds = new HashSet<int>(request.MemberRecordIds);
+        if (snapshotSubmittedIds.Count == 0 || !snapshot.LogicalRecordMemberIdGroups.Any(g => new HashSet<int>(g).SetEquals(snapshotSubmittedIds)))
+        {
+            throw new ConflictException("This Title Record's group membership no longer matches what was opened. Please refresh and try again.");
+        }
+
+        var anchor = await GetActiveRecordAsync(request.AnchorRecordId, cancellationToken);
+        var group = await GetEntryNumberGroupAsync(anchor, cancellationToken);
+        var currentLogicalRecords = BuildLogicalTitleRecords(group);
+        var serverCluster = currentLogicalRecords.First(c => c.MemberRecordIds.Contains(request.AnchorRecordId));
+
+        var submittedIds = new HashSet<int>(request.MemberRecordIds);
+        var serverIds = new HashSet<int>(serverCluster.MemberRecordIds);
+        if (submittedIds.Count == 0 || !submittedIds.SetEquals(serverIds))
+        {
+            throw new ConflictException("This Title Record's group membership has changed since it was opened. Please refresh and try again.");
+        }
+
+        var rdCode = request.RdCode?.Trim() ?? string.Empty;
+        var titleNo = request.Title?.Trim() ?? string.Empty;
+        var titleType = request.TitleType?.Trim() ?? string.Empty;
+
+        if (titleNo.Length == 0 || titleType.Length == 0)
+        {
+            throw new NotFoundException("No Title Sequence record was found.");
+        }
+
+        var result = await _sdAutoConversionClient.GetTitleSequenceAsync(
+            new SdTitleSequenceRequest { RdCode = rdCode, TitleType = titleType, TitleNo = titleNo },
+            cancellationToken);
+
+        if (!result.IsSuccess)
+        {
+            _logger.LogError(
+                "GetTitleSequence failed for logical Title Record (AnchorRecordId {AnchorRecordId}), RdCode {RdCode}, TitleNo {TitleNo}: {Error}",
+                request.AnchorRecordId, rdCode, titleNo, result.ErrorMessage);
+            throw new NotFoundException(result.ErrorMessage ?? "No Title Sequence record was found.");
+        }
+
+        if (result.Results.Count == 0)
+        {
+            throw new NotFoundException("No Title Sequence record was found.");
+        }
+
+        var userId = _currentUserService.UserId;
+
+        if (result.Results.Count == 1)
+        {
+            var sequence = result.Results[0].TitleSeq.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var confirmedContext = new TitleSequenceRetrievalContext
+            {
+                MemberRecordIds = request.MemberRecordIds.ToList(),
+                RdCode = rdCode,
+                Title = titleNo,
+                TitleType = titleType,
+                Sequence = sequence,
+                UserId = userId,
+            };
+
+            return new ManualValidationLogicalTitleSequenceDto
+            {
+                Sequence = sequence,
+                RetrievalToken = ProtectRetrievalContext(confirmedContext),
+            };
+        }
+
+        var candidates = result.Results.Select(x => new TitleSequenceCandidateDto
+        {
+            RdCode = x.RdCode,
+            Title = x.TitleNo ?? titleNo,
+            TitleType = x.TitleType ?? titleType,
+            Pbl = x.Pbl,
+            Sequence = x.TitleSeq.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        }).ToArray();
+
+        var pendingContext = new TitleSequenceRetrievalContext
+        {
+            MemberRecordIds = request.MemberRecordIds.ToList(),
+            RdCode = rdCode,
+            Title = titleNo,
+            TitleType = titleType,
+            CandidateSequences = candidates.Select(c => c.Sequence).ToList(),
+            UserId = userId,
+        };
+
+        return new ManualValidationLogicalTitleSequenceDto
+        {
+            IsAmbiguous = true,
+            Candidates = candidates,
+            RetrievalToken = ProtectRetrievalContext(pendingContext),
+        };
+    }
+
+    // STEP 3A (2026-12-22) - Selecting a candidate from the "Repeating Title Number" picker, for a
+    // consolidated Title Record - the counterpart of the old single-record Select Title Sequence
+    // flow (removed in STEP 11G.1). Accepts the PENDING
+    // token minted by the ambiguous-result branch of RetrieveTitleSequenceForLogicalTitleRecordAsync
+    // above, plus the user's chosen sequence, and validates: membership still matches the live
+    // cluster (same check every other method here performs); the token belongs to the current user
+    // and this same member set; and the chosen value is literally one of the token's own embedded
+    // candidate sequences (never an arbitrary/fabricated value - Section 3's "repeating-picker
+    // selections must correspond to genuinely-returned candidates"). Never persists - returns a new
+    // CONFIRMED token (same RdCode/Title/TitleType/user, now with the chosen Sequence) for the
+    // caller to carry into ApplyLogicalTitleRecordChanges, exactly like the single-match
+    // Retrieve path already does.
+    public async Task<ManualValidationLogicalTitleSequenceDto> SelectTitleSequenceForLogicalTitleRecordAsync(int anchorRecordId, IReadOnlyList<int> memberRecordIds, string editingSnapshotToken, string pendingToken, string selectedSequence, CancellationToken cancellationToken = default)
+    {
+        // STEP 11D (2026-12-23) - same additional protected-editing-context gate as
+        // RetrieveTitleSequenceForLogicalTitleRecordAsync's own leading comment explains - never a
+        // replacement for the live-re-cluster membership check just below.
+        var snapshot = await ValidateWholeGroupEditingSnapshotAsync(anchorRecordId, editingSnapshotToken, cancellationToken);
+        EnsureEditingSnapshotValid(snapshot);
+
+        var snapshotSubmittedIds = new HashSet<int>(memberRecordIds);
+        if (snapshotSubmittedIds.Count == 0 || !snapshot.LogicalRecordMemberIdGroups.Any(g => new HashSet<int>(g).SetEquals(snapshotSubmittedIds)))
+        {
+            throw new ConflictException("This Title Record's group membership no longer matches what was opened. Please refresh and try again.");
+        }
+
+        var anchor = await GetActiveRecordAsync(anchorRecordId, cancellationToken);
+        var group = await GetEntryNumberGroupAsync(anchor, cancellationToken);
+        var currentLogicalRecords = BuildLogicalTitleRecords(group);
+        var serverCluster = currentLogicalRecords.First(c => c.MemberRecordIds.Contains(anchorRecordId));
+
+        var submittedIds = new HashSet<int>(memberRecordIds);
+        var serverIds = new HashSet<int>(serverCluster.MemberRecordIds);
+        if (submittedIds.Count == 0 || !submittedIds.SetEquals(serverIds))
+        {
+            throw new ConflictException("This Title Record's group membership has changed since it was opened. Please refresh and try again.");
+        }
+
+        var pendingContext = UnprotectRetrievalContext(pendingToken);
+
+        var tokenMemberIds = new HashSet<int>(pendingContext.MemberRecordIds);
+        if (pendingContext.MemberRecordIds.Count == 0 || !tokenMemberIds.SetEquals(serverIds))
+        {
+            throw new BusinessValidationException("Your Title Sequence retrieval no longer matches this Title Record's membership. Please retrieve it again.");
+        }
+
+        if (pendingContext.UserId != _currentUserService.UserId)
+        {
+            throw new BusinessValidationException("Your Title Sequence retrieval could not be verified. Please retrieve it again.");
+        }
+
+        var chosenSequence = selectedSequence?.Trim() ?? string.Empty;
+        if (pendingContext.CandidateSequences == null || !pendingContext.CandidateSequences.Contains(chosenSequence, StringComparer.Ordinal))
+        {
+            throw new BusinessValidationException("The selected Title Sequence does not match any of the retrieved candidates. Please retrieve again.");
+        }
+
+        var confirmedContext = new TitleSequenceRetrievalContext
+        {
+            MemberRecordIds = pendingContext.MemberRecordIds,
+            RdCode = pendingContext.RdCode,
+            Title = pendingContext.Title,
+            TitleType = pendingContext.TitleType,
+            Sequence = chosenSequence,
+            UserId = pendingContext.UserId,
+        };
+
+        return new ManualValidationLogicalTitleSequenceDto
+        {
+            Sequence = chosenSequence,
+            RetrievalToken = ProtectRetrievalContext(confirmedContext),
+        };
     }
 
     // GetRemarksHistoryAsync's own group lookup - mirrors GetEntryNumberGroupAsync's exact
@@ -2334,3 +4028,89 @@ public class ManualValidationService : IManualValidationService
         }
     }
 }
+
+// Outcome of one ApplyLogicalTitleRecordChanges call (Step 2, 2026-12-22) - mirrors
+// SplitValuePreparationResult's placement (a small result type living beside the service it
+// belongs to, not in Models/Dtos, since it is not yet consumed outside this file).
+// UpdatedMemberRecordIds is empty when nothing actually changed (a true no-op Save); the
+// per-field *Changed flags are forward-looking only - Step 4 (Action History) will use them to
+// build its change descriptions instead of recomputing the same diff a second time.
+public sealed record LogicalTitleRecordSaveResult(
+    IReadOnlyList<int> UpdatedMemberRecordIds,
+    bool TitleChanged,
+    bool TitleTypeChanged,
+    bool PlanChanged,
+    bool BlockChanged,
+    bool LotChanged,
+    bool TitleSequenceChanged);
+
+// Outcome of one ValidateLogicalTitleRecordsForReadyForMigrationPreviewAsync call (Step 6,
+// 2026-12-22) - one entry per logical Title Record that has at least one incomplete physical
+// member (ComputeMissingFields - unchanged); a fully-complete logical Title Record never appears.
+public sealed record LogicalTitleRecordMissingFieldsResult(
+    string Label,
+    IReadOnlyList<int> MemberRecordIds,
+    IReadOnlyList<string> AffectedRequestNumbers,
+    IReadOnlyList<string> MissingFields,
+    string Message);
+
+// Outcome of one CreateWholeGroupEditingSnapshotAsync call (Step 11B, 2026-12-22) - the protected
+// token itself, plus its issue/expiry timestamps purely for display/logging (the token's own
+// expiration is independently enforced by ITimeLimitedDataProtector regardless of whether a
+// caller even reads ExpiresAtUtc).
+public sealed record WholeGroupEditingSnapshotResult(string Token, DateTime IssuedAtUtc, DateTime ExpiresAtUtc);
+
+// Every way ValidateWholeGroupEditingSnapshotAsync can refuse a snapshot - kept as a distinct
+// enum (rather than a bare bool) so a future caller (Step 11C) can show a tailored message per
+// category, and so this step's own verification harness can assert on exactly WHY a given
+// scenario was rejected, not just THAT it was.
+public enum WholeGroupEditingSnapshotFailureReason
+{
+    None,
+    InvalidOrExpiredToken,
+    AnchorMismatch,
+    UserMismatch,
+    GroupMembershipChanged,
+    DocumentMappingChanged,
+
+    // STEP 11C (2026-12-22) - identity/position/ownership unchanged, but a document's own mutable
+    // classification/rename state (or its full source path) drifted since the snapshot was issued -
+    // see ValidateWholeGroupEditingSnapshotAsync's own documentsStateMatch check.
+    DocumentStateChanged,
+}
+
+// Outcome of one ValidateWholeGroupEditingSnapshotAsync call. When IsValid, the remaining
+// properties ARE the server's own authoritative baseline (sourced entirely from the protected
+// token this method just verified, never from any value a caller supplied) - Step 11C's unified
+// Save is expected to treat OriginalMemberValuesByRecordId as its one source of truth for
+// "Original" field comparisons, never whatever a client-submitted Original* DTO field claims.
+public sealed record WholeGroupEditingSnapshotValidationResult(
+    bool IsValid,
+    WholeGroupEditingSnapshotFailureReason FailureReason,
+    string? Message,
+    int AnchorRecordId,
+    string? RdCode,
+    string? EntryNumberRange,
+    string? OriginalRdName,
+    IReadOnlyList<int> MemberRecordIds,
+    IReadOnlyList<IReadOnlyList<int>> LogicalRecordMemberIdGroups,
+    IReadOnlyDictionary<int, ManualValidationTitleRecordDto> OriginalMemberValuesByRecordId)
+{
+    public static WholeGroupEditingSnapshotValidationResult Invalid(int anchorRecordId, WholeGroupEditingSnapshotFailureReason reason, string message) =>
+        new(false, reason, message, anchorRecordId, null, null, null, Array.Empty<int>(), Array.Empty<IReadOnlyList<int>>(), new Dictionary<int, ManualValidationTitleRecordDto>());
+}
+
+// Outcome of one SaveManualValidationUnifiedAsync call (Step 11C, 2026-12-22) - the
+// refreshed flat detail view (same shape MapToDetail/OpenForEditAsync already return), the same
+// Save's refreshed CONSOLIDATED logical view (same shape GetLogicalTitleRecordsAsync already
+// returns - a successful Save can itself change clustering, e.g. a Title Number correction that
+// consolidates or splits logical records, so this is only ever meaningful AFTER the Save, never
+// computed from stale pre-Save data), a freshly-minted editing snapshot for the caller's next edit
+// session (the one just used is stale the instant this Save succeeds), and the exact Remarks text
+// written to the single combined RecordHistory row, so a caller (or this step's own verification
+// harness) can assert on it without a second database read.
+public sealed record ManualValidationUnifiedSaveResult(
+    ManualValidationDetailDto Detail,
+    IReadOnlyList<ManualValidationLogicalTitleRecordDto> LogicalTitleRecords,
+    WholeGroupEditingSnapshotResult NewEditingSnapshot,
+    string Remarks);

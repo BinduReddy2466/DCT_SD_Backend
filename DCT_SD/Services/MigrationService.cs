@@ -170,14 +170,37 @@ public class MigrationService : IMigrationService
             // (ProcessingStatus = Pending, the legacy System-Migration one; or ProcessingStatus =
             // null with MigrationStatus = ReadyForMigration, every freshly-generated
             // Entry-Number-Range x Title-Sequence combination from Manual Validation) and both must
-            // disable View/Reprocess identically - there is no "Initiate Migration" button left
-            // anywhere on this page for a human to act on either one from here.
+            // disable View identically - there is no "Initiate Migration" button left anywhere on
+            // this page for a human to act on either one from here under ordinary circumstances
+            // (this state is normally transient - InitiateMigrationAsync runs moments after
+            // creation).
             CanView = consolidatedStatus is not ("Ready for Migration" or "Migrating"),
             // Also true when SdStatus is Failed (changed 2026-12-01) - see Details.cshtml's
             // canReprocess for why: a record already showing "Migrated" (partial document
             // success) can still have a document that needs retrying.
+            //
+            // STEP 11G.1 (2026-12-23, Durable Ready for Migration claim) - also true for a record
+            // that's durably persisted (ProcessingStatus == null, AttemptCount == 0) but has never
+            // actually been attempted. Before this step, the ONLY way such a row could exist was as
+            // a sub-second gap between PrepareAndSubmitSplitValueAsync's own Add+SaveChangesAsync
+            // and its own immediately-following InitiateMigrationAsync call, in the SAME method
+            // invocation - never observable by a human. Since ManualValidationService.
+            // MarkReadyForMigrationAsync now persists this durable claim synchronously but defers
+            // the actual staging/submission (InitiateMigrationAsync, via
+            // MigrationService.ProcessEntryNumbersSequentiallyAsync) to a background work item
+            // queued on the in-process, non-durable IBackgroundTaskQueue, a process
+            // crash/restart between those two steps can leave a record genuinely stuck at this
+            // state indefinitely - with no automatic retry. Offering Reprocess here (mechanically
+            // already supported - ReprocessAsync's own claim only excludes ProcessingStatus ==
+            // Processing, and a freshly-created record's own MigrationDocuments already start at
+            // MigrationDocumentStatus.Pending, which ReprocessAsync's own eligibility check already
+            // accepts) is this engagement's chosen recovery path over a schema change or a
+            // durable-queue redesign - accepted trade-off: the button is also visible (harmlessly,
+            // the same atomic claim both actions share makes a race safe - see InitiateMigrationAsync's
+            // own comment) during the ordinary sub-second window before the background phase runs.
             CanReprocess = r.ProcessingStatus is MigrationProcessingStatus.Failed or MigrationProcessingStatus.RetryPending
-                || r.SdStatus == SupportingDocumentStatus.Failed,
+                || r.SdStatus == SupportingDocumentStatus.Failed
+                || (r.ProcessingStatus == null && r.AttemptCount == 0 && repTitle.MigrationStatus == MigrationStatus.ReadyForMigration),
         };
     }
 
@@ -1157,6 +1180,43 @@ public class MigrationService : IMigrationService
     // Monitoring's Reprocess action - by design, never by leaving the request on Manual Validation.
     public async Task<SplitValuePreparationResult> PrepareAndSubmitSplitValueAsync(MigrationRecord builtRecord, CancellationToken cancellationToken = default)
     {
+        var persisted = await PersistSplitValueRecordAsync(builtRecord, cancellationToken);
+        if (!persisted.Success)
+        {
+            return persisted;
+        }
+
+        // Now persisted and visible on Migration Monitoring - continue into the existing,
+        // unchanged API-call flow immediately. ProcessMigrationGroupAsync's own staging call will
+        // see StagedImagePath already set + the file present and simply reuse it (existing reuse
+        // logic) - no double copy. An exception here is not expected (InitiateMigrationAsync's own
+        // atomic claim can't realistically lose a race for an id this call just created, and every
+        // ordinary API/staging-reuse failure is already caught internally, leaving the record
+        // RetryPending/Failed with its own LastFailureReason) - logged defensively rather than
+        // thrown, since preparation itself already succeeded and the record already exists.
+        try
+        {
+            await InitiateMigrationAsync(builtRecord.Id, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "PrepareAndSubmitSplitValueAsync: unexpected error initiating migration for newly created MigrationRecord {Id}.", builtRecord.Id);
+        }
+
+        return persisted;
+    }
+
+    // STEP 11G.1 (2026-12-23, Durable Ready for Migration claim) - extracted unchanged from
+    // PrepareAndSubmitSplitValueAsync above (same Add+SaveChangesAsync, same DbUpdateException/
+    // DetachGraph handling) so ManualValidationService.MarkReadyForMigrationAsync can call just
+    // this persist half SYNCHRONOUSLY, inside its own SQL Server lock, instead of only building an
+    // in-memory batch that used to get persisted later, in a background work item that can be lost
+    // entirely if the process restarts before it runs (see that method's own comment for the full
+    // rationale). PrepareAndSubmitSplitValueAsync itself now just calls this, then
+    // InitiateMigrationAsync - unchanged behavior for every other existing caller (Auto Migration's
+    // CreateMigrationRecordsForOcrExtractionGroupAsync).
+    public async Task<SplitValuePreparationResult> PersistSplitValueRecordAsync(MigrationRecord builtRecord, CancellationToken cancellationToken = default)
+    {
         try
         {
             _context.MigrationRecords.Add(builtRecord);
@@ -1180,23 +1240,6 @@ public class MigrationService : IMigrationService
             return new SplitValuePreparationResult(false, null, reason);
         }
 
-        // Now persisted and visible on Migration Monitoring - continue into the existing,
-        // unchanged API-call flow immediately. ProcessMigrationGroupAsync's own staging call will
-        // see StagedImagePath already set + the file present and simply reuse it (existing reuse
-        // logic) - no double copy. An exception here is not expected (InitiateMigrationAsync's own
-        // atomic claim can't realistically lose a race for an id this call just created, and every
-        // ordinary API/staging-reuse failure is already caught internally, leaving the record
-        // RetryPending/Failed with its own LastFailureReason) - logged defensively rather than
-        // thrown, since preparation itself already succeeded and the record already exists.
-        try
-        {
-            await InitiateMigrationAsync(builtRecord.Id, cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "PrepareAndSubmitSplitValueAsync: unexpected error initiating migration for newly created MigrationRecord {Id}.", builtRecord.Id);
-        }
-
         return new SplitValuePreparationResult(true, builtRecord.Id, null);
     }
 
@@ -1206,12 +1249,26 @@ public class MigrationService : IMigrationService
     // it.
     private void DetachGraph(MigrationRecord record)
     {
-        foreach (var document in record.Documents)
+        // STEP 11G.1 closeout (2026-12-23) - snapshot both collections via ToList() before
+        // iterating. Setting a dependent's own State to Detached triggers EF Core's relationship
+        // fixup, which removes that entity from its principal's live collection navigation (the
+        // SAME List<T> instance record.Documents/record.Titles already is) - mutating it while a
+        // plain foreach is still enumerating it throws "Collection was modified; enumeration
+        // operation may not execute." Reproduced empirically: any record with >=1 Title (i.e. every
+        // real split-value record) threw this the moment a conflicting duplicate combination hit
+        // this method, which would otherwise have propagated past PersistSplitValueRecordAsync's own
+        // catch (it does not run inside that catch's own try) straight into
+        // BuildReadyForMigrationBatchAsync's loop and MarkReadyForMigrationAsync's outer catch -
+        // aborting and rolling back the ENTIRE Ready for Migration transaction (every other,
+        // unrelated combination in the same click included) instead of just logging this one
+        // combination as failed and continuing, exactly the "independent and sequential processing"
+        // regression this closeout step was asked to rule out.
+        foreach (var document in record.Documents.ToList())
         {
             _context.Entry(document).State = EntityState.Detached;
         }
 
-        foreach (var title in record.Titles)
+        foreach (var title in record.Titles.ToList())
         {
             _context.Entry(title).State = EntityState.Detached;
         }
@@ -2251,19 +2308,7 @@ public class MigrationService : IMigrationService
                     IsUnclassified = d.CodeLookupId is null,
                 })
                 .ToArray(),
-            TitleRecords = titleRecords.Select(t => new MigrationTitleRecordDto
-            {
-                Id = t.Id,
-                Title = t.Title,
-                TitleSequence = t.TitleSequence,
-                MigrationType = r.MigrationType?.ToString(),
-                MigrationStatus = TitleLevelMigrationStatus(t.TitleTargetSystemValidation, alreadyAssociatedTitleValue, newAssociationTitleValue) ?? string.Empty,
-                // Associated Title-level value ("Already Associated"/"Associated") - distinct from
-                // r.TargetSystemValidation, which is this same record's Entry Record-level value
-                // ("Existing"/"Not Existing").
-                TargetSystemValidation = t.TitleTargetSystemValidation,
-                ReasonForFailing = r.LastFailureReason,
-            }).ToArray(),
+            TitleRecords = ConsolidateTitleRecordsForDisplay(titleRecords, r, alreadyAssociatedTitleValue, newAssociationTitleValue),
             ActionHistory = recordHistoryLog.Select(h => new MigrationActionHistoryDto
                 {
                     ActionDate = h.Log_Date,
@@ -2327,6 +2372,64 @@ public class MigrationService : IMigrationService
                 .OrderByDescending(h => h.ActionDate)
                 .ToArray(),
         };
+    }
+
+    // STEP 12 (2026-12-23, Migration Monitoring Title Record Display Consolidation) - a display-
+    // only row DEDUP (never aggregation - Plan/Block/Lot are explicitly out of scope and stay
+    // off MigrationTitleRecordDto entirely, per the client's own clarification): multiple physical
+    // MigrationRecordTitle rows within this SAME MigrationRecord that are fully compatible on
+    // every field this section displays collapse into one row. TitleType is fetched here purely
+    // to use as part of the consolidation key (two rows sharing the same Title Number/Sequence but
+    // a different, populated Title Type must NOT collapse) - it is never placed on
+    // MigrationTitleRecordDto and never reaches either render path (Details.cshtml's server-
+    // rendered table or migration-monitoring.js's client-rendered expand panel, both of which
+    // consume this same TitleRecords list via MigrationDetailDto/the Expand action's JSON), so no
+    // Title Type column is introduced anywhere. Purely a projection over the existing `titleRecords`
+    // read already in hand - the underlying physical MigrationRecordTitle rows, Reprocess, Auto
+    // Migration, and the external API payload construction all keep using the original,
+    // unconsolidated collections elsewhere in this class; nothing here mutates or re-queries them.
+    private static MigrationTitleRecordDto[] ConsolidateTitleRecordsForDisplay(
+        IReadOnlyList<MigrationRecordTitle> titleRecords,
+        MigrationRecord r,
+        string alreadyAssociatedTitleValue,
+        string newAssociationTitleValue)
+    {
+        var seenKeys = new HashSet<(string Title, string TitleType, string TitleSequence, string MigrationStatus, string TargetSystemValidation, string ReasonForFailing)>();
+        var result = new List<MigrationTitleRecordDto>();
+
+        foreach (var t in titleRecords.OrderBy(t => t.Id))
+        {
+            var migrationStatus = TitleLevelMigrationStatus(t.TitleTargetSystemValidation, alreadyAssociatedTitleValue, newAssociationTitleValue) ?? string.Empty;
+
+            var key = (
+                Title: (t.Title ?? string.Empty).Trim().ToUpperInvariant(),
+                TitleType: t.TitleType?.ToString().Trim().ToUpperInvariant() ?? string.Empty,
+                TitleSequence: (t.TitleSequence ?? string.Empty).Trim().ToUpperInvariant(),
+                MigrationStatus: migrationStatus.Trim().ToUpperInvariant(),
+                TargetSystemValidation: (t.TitleTargetSystemValidation ?? string.Empty).Trim().ToUpperInvariant(),
+                ReasonForFailing: (r.LastFailureReason ?? string.Empty).Trim().ToUpperInvariant());
+
+            if (!seenKeys.Add(key))
+            {
+                continue;
+            }
+
+            result.Add(new MigrationTitleRecordDto
+            {
+                Id = t.Id,
+                Title = t.Title,
+                TitleSequence = t.TitleSequence,
+                MigrationType = r.MigrationType?.ToString(),
+                MigrationStatus = migrationStatus,
+                // Associated Title-level value ("Already Associated"/"Associated") - distinct from
+                // r.TargetSystemValidation, which is this same record's Entry Record-level value
+                // ("Existing"/"Not Existing").
+                TargetSystemValidation = t.TitleTargetSystemValidation,
+                ReasonForFailing = r.LastFailureReason,
+            });
+        }
+
+        return result.ToArray();
     }
 
     private static string DisplayLogActivity(string activity) => activity switch

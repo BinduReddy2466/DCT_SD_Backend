@@ -148,36 +148,54 @@ public class ManualValidationController : Controller
         return File(result.Bytes, contentType);
     }
 
+    // STEP 11D (2026-12-23, Manual Validation Controller and DTO Integration) - the controller
+    // entry point for the Step 11C/11C.1 unified Save (General Information + one or more logical
+    // Title Record edits + Supporting Document Type/rename corrections, as ONE atomic Save with ONE
+    // combined Action History entry). STEP 11E wired this in as the Details page's only Save path;
+    // STEP 11G.1 removed the old single-physical-record Save action this comment used to describe,
+    // once a repository-wide reference search confirmed the live view/JS no longer called it.
+    // FormData/indexed model binding (ManualValidationUnifiedSaveRequestDto.LogicalTitleRecords
+    // binds via ASP.NET Core's own indexed-complex-object convention) - no JSON request body, so
+    // existing antiforgery/authorization/model-binding behavior is completely unchanged; see this
+    // method's own Step 11D note on why that was the smallest maintainable choice.
+    //
+    // `id` (route) is validated against `model.AnchorRecordId` (both must refer to the same record)
+    // before the service is ever called - a defensive check against a route/body mismatch, since
+    // the service itself only ever reads AnchorRecordId off the model.
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> Save(int id, SaveManualValidationRequestDto model, CancellationToken cancellationToken)
+    public async Task<IActionResult> SaveUnified(int id, ManualValidationUnifiedSaveRequestDto model, CancellationToken cancellationToken)
     {
+        if (id != model.AnchorRecordId)
+        {
+            return Json(new { success = false, message = "The submitted record does not match the record being edited. Please refresh and try again." });
+        }
+
         try
         {
-            var detail = await _manualValidationService.SaveAsync(id, model, cancellationToken);
-            // Renaming a document's file changes its DocumentName, which the Supporting
-            // Documents list/viewer are sorted by - so the full, freshly re-sorted list is
-            // returned here too, not just on the initial page load. titleRecords is likewise
-            // returned so a re-save immediately reflects each row's own freshly computed missing
-            // fields, without a full page reload.
-            return Json(new { success = true, message = "Saved Successfully.", rdName = detail.RdName ?? "", missingFields = detail.MissingFields, titleRecords = detail.TitleRecords, documents = detail.Documents });
+            var result = await _manualValidationService.SaveManualValidationUnifiedAsync(model, cancellationToken);
+            return Json(new
+            {
+                success = true,
+                message = "Saved Successfully.",
+                rdName = result.Detail.RdName ?? "",
+                missingFields = result.Detail.MissingFields,
+                titleRecords = result.Detail.TitleRecords,
+                logicalTitleRecords = result.LogicalTitleRecords,
+                documents = result.Detail.Documents,
+                editingSnapshotToken = result.NewEditingSnapshot.Token,
+                editingSnapshotExpiresAtUtc = result.NewEditingSnapshot.ExpiresAtUtc,
+            });
         }
-        catch (Exception ex) when (ex is NotFoundException or ForbiddenAppException or BusinessValidationException)
+        catch (Exception ex) when (ex is NotFoundException or ForbiddenAppException or BusinessValidationException or ConflictException)
         {
             return Json(new { success = false, message = ex.Message });
         }
-        // A Document Type correction renames a physical file on disk (see
-        // ManualValidationService.ApplyDocumentTypeChange) - unlike the exceptions above, a file
-        // system failure here (e.g. the destination file already exists, or the file is locked/
-        // permission-denied) isn't a BusinessValidationException, so without this it would fall
-        // through to the app's generic HTML error page instead of JSON, which the client's
-        // fetch(...).then(r => r.json()) can't parse - the Save silently appears to do nothing at
-        // all in the browser, with no toast and no indication of what happened. Caught here so the
-        // user always gets an explicit error message instead of silence, while the full exception
-        // is still logged for diagnosis.
+        // Same rationale as the existing Save action above - a Document Type correction renames a
+        // physical file on disk, and a filesystem failure here isn't a BusinessValidationException.
         catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
         {
-            _logger.LogError(ex, "Manual Validation Save failed for record {RecordId} due to a file system error.", id);
+            _logger.LogError(ex, "Manual Validation unified Save failed for record {RecordId} due to a file system error.", id);
             return Json(new { success = false, message = "Unable to save changes because a supporting document file could not be renamed on disk. Please try again, and contact support if this keeps happening." });
         }
     }
@@ -236,13 +254,17 @@ public class ManualValidationController : Controller
     // "queued for migration" message either (client requirement, 2026-11-28: not in the acceptance
     // criteria) - the page just redirects silently once every combination in the group has been
     // queued, which is now always the outcome of a single click (no more "next" click to wait for).
+    // STEP 11F (2026-12-23) - editingSnapshotToken is the protected snapshot doSave() just
+    // refreshed and stored client-side (manual-validation-details.js's Ready for Migration handler
+    // always calls doSave(true) first, then reads the field it updated on success) - see
+    // MarkReadyForMigrationAsync's own comment for why a fresh DB query alone isn't sufficient.
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> ReadyForMigration(int id, CancellationToken cancellationToken)
+    public async Task<IActionResult> ReadyForMigration(int id, string editingSnapshotToken, CancellationToken cancellationToken)
     {
         try
         {
-            var batch = await _manualValidationService.MarkReadyForMigrationAsync(id, cancellationToken);
+            var batch = await _manualValidationService.MarkReadyForMigrationAsync(id, editingSnapshotToken, cancellationToken);
             if (batch is null)
             {
                 // Nothing left at all (every combination already attempted) - redirect silently,
@@ -268,12 +290,16 @@ public class ManualValidationController : Controller
         }
         catch (ConflictException)
         {
-            // A genuine near-simultaneous duplicate-click race (client requirement, 2026-11-28: not
-            // in the acceptance criteria, so no toast for this specific case either) - the DB
-            // uniqueness check already prevented any duplicate row/submission; this is purely a
-            // UI-level "someone else's click already landed a moment ago" collision, so the page
-            // just reloads silently (same shape as an ordinary successful click) to show the
-            // current, already-correct state.
+            // Covers two distinct cases with the same existing UI treatment: (a) the original
+            // near-simultaneous duplicate-click race (client requirement, 2026-11-28: not in the
+            // acceptance criteria, so no toast for this specific case either) - the DB uniqueness
+            // check already prevented any duplicate row/submission; and (b) STEP 11F's own
+            // confirmed-group-protection rejections (stale snapshot, group membership changed since
+            // Save, relevant Title/Sequence state drifted) - EnsureEditingSnapshotValid's own
+            // ConflictException. Both are "what you clicked no longer matches the current state";
+            // a silent reload re-fetches the page's live group/snapshot, which already satisfies
+            // Section 3's "reject the operation and request refresh" without inventing a second,
+            // differently-worded failure path for what is functionally the same situation.
             return Json(new { success = true, redirect = false });
         }
         catch (Exception ex) when (ex is NotFoundException or BusinessValidationException or ForbiddenAppException)
@@ -282,34 +308,45 @@ public class ManualValidationController : Controller
         }
     }
 
+    // STEP 11D (2026-12-23) - the logical (consolidated) Title Record counterpart of the old
+    // single-physical-record Retrieve Title Sequence action (removed in STEP 11G.1 once a
+    // repository-wide reference search confirmed the live view/JS no longer called it). Never
+    // persists (Section 6) - unlike that old action, the non-ambiguous success branch still returns
+    // a RetrievalToken, since the eventual Save needs it as proof this value actually came from a
+    // genuine Retrieve action.
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> RetrieveTitleSequence(RetrieveTitleSequenceRequestDto model, CancellationToken cancellationToken)
+    public async Task<IActionResult> RetrieveLogicalTitleSequence(ManualValidationLogicalTitleRecordRetrieveSequenceRequestDto model, CancellationToken cancellationToken)
     {
         try
         {
-            var result = await _manualValidationService.RetrieveTitleSequenceAsync(model, cancellationToken);
+            var result = await _manualValidationService.RetrieveTitleSequenceForLogicalTitleRecordAsync(model, cancellationToken);
             if (result.IsAmbiguous)
             {
-                return Json(new { success = false, ambiguous = true, candidates = result.Candidates });
+                return Json(new { success = false, ambiguous = true, candidates = result.Candidates, retrievalToken = result.RetrievalToken });
             }
 
-            return Json(new { success = true, sequence = result.Sequence });
+            return Json(new { success = true, sequence = result.Sequence, retrievalToken = result.RetrievalToken });
         }
-        catch (NotFoundException ex)
+        catch (Exception ex) when (ex is NotFoundException or BusinessValidationException or ConflictException)
         {
             return Json(new { success = false, message = ex.Message });
         }
     }
 
+    // STEP 11D (2026-12-23) - the logical (consolidated) Title Record counterpart of the old
+    // single-physical-record Select Title Sequence action (removed in STEP 11G.1 - see
+    // RetrieveLogicalTitleSequence's own comment above) - the "Repeating Title Number" picker's
+    // confirmation step. Never persists (Section 7) - returns a CONFIRMED retrieval token, same as
+    // the Retrieve action above.
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> SelectTitleSequence(int recordId, string sequence, CancellationToken cancellationToken)
+    public async Task<IActionResult> SelectLogicalTitleSequence(int anchorRecordId, List<int> memberRecordIds, string editingSnapshotToken, string pendingToken, string selectedSequence, CancellationToken cancellationToken)
     {
         try
         {
-            await _manualValidationService.SelectTitleSequenceAsync(recordId, sequence, cancellationToken);
-            return Json(new { success = true });
+            var result = await _manualValidationService.SelectTitleSequenceForLogicalTitleRecordAsync(anchorRecordId, memberRecordIds, editingSnapshotToken, pendingToken, selectedSequence, cancellationToken);
+            return Json(new { success = true, sequence = result.Sequence, retrievalToken = result.RetrievalToken });
         }
         catch (Exception ex) when (ex is NotFoundException or BusinessValidationException or ForbiddenAppException or ConflictException)
         {

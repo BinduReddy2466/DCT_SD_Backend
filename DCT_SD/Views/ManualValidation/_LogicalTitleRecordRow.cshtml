@@ -1,0 +1,62 @@
+@model DCT_SD.Models.ViewModels.LogicalTitleRecordRowViewModel
+@{
+    var i = Model.Index;
+    var lr = Model.Record;
+    // STEP 11E Section 12 - "missing" is computed from the authoritative, server-computed
+    // MissingFields already present on each physical Member (ManualValidationTitleRecordDto) - a
+    // field is outlined gold here if ANY underlying member still has it flagged, even when the
+    // consolidated aggregate itself shows a populated value (e.g. Plan aggregated from one member
+    // while another member's own Plan is still blank/missing). This is the same gold-outline
+    // convention General Information/the old physical rows already use - no new UI is introduced.
+    var memberMissing = new HashSet<string>(lr.Members.SelectMany(m => m.MissingFields));
+    var memberIdsCsv = string.Join(",", lr.MemberRecordIds);
+    var anchorRecordId = lr.MemberRecordIds.Count > 0 ? lr.MemberRecordIds[0] : 0;
+    // Section 12 - a populated consolidated Title Sequence can still have come from just ONE
+    // member while others remain incomplete (BuildLogicalTitleRecords' own "0/1 distinct populated
+    // value" merge rule) - flagged here via a native title tooltip on the Title Sequence cell
+    // itself, reusing the existing gold-outline convention rather than a new modal/badge.
+    var hasIncompleteMember = lr.Members.Any(m => m.MissingFields.Count > 0);
+    var showIncompleteSequenceHint = hasIncompleteMember && !string.IsNullOrWhiteSpace(lr.TitleSequence);
+}
+<tr data-logical-title-record-row data-title-record-index="@i" data-member-record-ids="@memberIdsCsv" data-anchor-record-id="@anchorRecordId">
+    <td class="small text-muted">@(i + 1)</td>
+    <td class="mb-3 @(memberMissing.Contains("title") ? "missing-field" : "")">
+        <input type="hidden" id="mvAnchor_@i" name="LogicalTitleRecords[@i].AnchorRecordId" value="@anchorRecordId" />
+        @for (var m = 0; m < lr.MemberRecordIds.Count; m++)
+        {
+            <input type="hidden" name="LogicalTitleRecords[@i].MemberRecordIds[@m]" value="@lr.MemberRecordIds[m]" />
+        }
+        <input type="hidden" id="mvOrigTitle_@i" name="LogicalTitleRecords[@i].OriginalTitle" value="@lr.Title" />
+        <input type="hidden" id="mvOrigTitleType_@i" name="LogicalTitleRecords[@i].OriginalTitleType" value="@lr.TitleType" />
+        <input type="hidden" id="mvOrigPlan_@i" name="LogicalTitleRecords[@i].OriginalPlan" value="@lr.Plan" />
+        <input type="hidden" id="mvOrigBlock_@i" name="LogicalTitleRecords[@i].OriginalBlock" value="@lr.Block" />
+        <input type="hidden" id="mvOrigLot_@i" name="LogicalTitleRecords[@i].OriginalLot" value="@lr.Lot" />
+        <input type="hidden" id="mvOrigTitleSeq_@i" name="LogicalTitleRecords[@i].OriginalTitleSequence" value="@lr.TitleSequence" />
+        <input type="hidden" id="mvTitleSeqToken_@i" name="LogicalTitleRecords[@i].TitleSequenceRetrievalToken" value="" />
+        <input type="text" class="form-control form-control-sm" id="mvTitle_@i" name="LogicalTitleRecords[@i].Title" value="@lr.Title" aria-label="Title Number" />
+    </td>
+    <td class="mb-3 @(memberMissing.Contains("titleType") ? "missing-field" : "")">
+        <select class="form-select form-select-sm" id="mvTitleType_@i" name="LogicalTitleRecords[@i].TitleType" aria-label="Title Type">
+            <option value="">Select</option>
+            <option value="TCT" selected="@(lr.TitleType == "TCT")">TCT</option>
+            <option value="OCT" selected="@(lr.TitleType == "OCT")">OCT</option>
+        </select>
+    </td>
+    <td class="mb-3 @(memberMissing.Contains("plan") ? "missing-field" : "")">
+        <input type="text" class="form-control form-control-sm" id="mvPlan_@i" name="LogicalTitleRecords[@i].Plan" value="@lr.Plan" aria-label="Plan Number" />
+    </td>
+    <td class="mb-3 @(memberMissing.Contains("block") ? "missing-field" : "")">
+        <input type="text" class="form-control form-control-sm" id="mvBlock_@i" name="LogicalTitleRecords[@i].Block" value="@lr.Block" aria-label="Block Number" />
+    </td>
+    <td class="mb-3 @(memberMissing.Contains("lot") ? "missing-field" : "")">
+        <input type="text" class="form-control form-control-sm" id="mvLot_@i" name="LogicalTitleRecords[@i].Lot" value="@lr.Lot" aria-label="Lot Number" />
+    </td>
+    <td class="mb-3 @((memberMissing.Contains("titleSequence") || showIncompleteSequenceHint) ? "missing-field" : "")"
+        title="@(showIncompleteSequenceHint ? "Retrieved for one or more members only - some physical records in this Title Record still have missing fields." : null)">
+        <input type="text" class="form-control form-control-sm bg-body-secondary font-monospace" id="mvTitleSeq_@i" name="LogicalTitleRecords[@i].TitleSequence" readonly
+               placeholder="@(string.IsNullOrWhiteSpace(lr.TitleSequence) ? "Not yet retrieved" : "")" value="@lr.TitleSequence" aria-label="Title Sequence" />
+    </td>
+    <td>
+        <button type="button" class="btn btn-outline-secondary btn-sm w-100" data-mv-retrieve-title-seq data-title-record-index="@i">Retrieve Title Sequence</button>
+    </td>
+</tr>

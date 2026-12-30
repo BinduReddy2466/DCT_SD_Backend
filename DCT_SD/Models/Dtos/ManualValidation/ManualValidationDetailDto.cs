@@ -27,4 +27,24 @@ public class ManualValidationDetailDto
     // document's 1-based position in that merged/sorted list, not a position within any single
     // row's own DocumentsJson.
     public IReadOnlyList<ManualValidationDocumentDto> Documents { get; set; } = Array.Empty<ManualValidationDocumentDto>();
+
+    // STEP 11D (2026-12-23, Manual Validation Controller and DTO Integration) - the consolidated
+    // logical view of TitleRecords above (Step 1's "Repeated Title Number Consolidation" -
+    // ManualValidationService.BuildLogicalTitleRecords/GetLogicalTitleRecordsAsync), now surfaced
+    // on the live Details response for the first time. TitleRecords (physical, one row per group
+    // member) is deliberately NOT removed - the current Razor view/JS still render from it and
+    // continue to work unchanged until Step 11E's consolidated-view cutover; this is purely an
+    // ADDITIVE field.
+    public IReadOnlyList<ManualValidationLogicalTitleRecordDto> LogicalTitleRecords { get; set; } = Array.Empty<ManualValidationLogicalTitleRecordDto>();
+
+    // STEP 11D - the Step 11B protected whole-group editing snapshot token, minted from the EXACT
+    // SAME group/anchor this Detail model itself was just built from (never a separate, later
+    // query that could race and describe a different membership - see
+    // ManualValidationService.OpenForEditAsync's own comment). The unified Save
+    // (SaveManualValidationUnifiedAsync) and the logical Title Sequence retrieval/selection
+    // endpoints all require this token. Only the token and its expiry are exposed here - never the
+    // snapshot's own internal protected payload (original RdCode/EntryNumberRange/member values),
+    // which stays opaque/encrypted inside the token itself.
+    public string EditingSnapshotToken { get; set; } = string.Empty;
+    public DateTime EditingSnapshotExpiresAtUtc { get; set; }
 }

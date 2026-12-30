@@ -351,3 +351,9 @@ static bool IsMissingOrExpired(string? accessToken)
         return true;
     }
 }
+
+// STEP 11D (2026-12-23): top-level statements auto-generate an `internal` partial Program class,
+// which a separate test project cannot reference. This marker only widens that class's own
+// accessibility to public (zero behavior change) so WebApplicationFactory<Program> can be used
+// for ASP.NET Core integration testing from a disposable test harness project.
+public partial class Program { }

@@ -29,6 +29,17 @@ public interface IMigrationService
     // the destination directory is removed only if this call created it and it's now empty - the
     // caller is expected to continue with the next split value regardless of the outcome here.
     Task<SplitValuePreparationResult> PrepareAndSubmitSplitValueAsync(Models.Entities.MigrationRecord builtRecord, CancellationToken cancellationToken = default);
+
+    // STEP 11G.1 (2026-12-23, Durable Ready for Migration claim) - the persist-only half of what
+    // PrepareAndSubmitSplitValueAsync does (Add + SaveChangesAsync, same failure handling/
+    // DetachGraph-on-conflict behavior - PrepareAndSubmitSplitValueAsync itself now just calls this
+    // and then InitiateMigrationAsync, unchanged for every existing caller). Exposed independently
+    // so ManualValidationService.MarkReadyForMigrationAsync can persist the durable claim
+    // SYNCHRONOUSLY, inside its own SQL Server lock, before the lock releases - the
+    // staging/external-API phase (InitiateMigrationAsync) is deferred to the background exactly as
+    // before, now driven by ProcessEntryNumbersSequentiallyAsync against the ids this call already
+    // persisted, instead of rebuilding and re-persisting them from scratch in the background.
+    Task<SplitValuePreparationResult> PersistSplitValueRecordAsync(Models.Entities.MigrationRecord builtRecord, CancellationToken cancellationToken = default);
     Task<string?> GetDocumentImagePathAsync(int migrationId, int documentId, CancellationToken cancellationToken = default);
 
     // The PHILARIS-RD comparison image for a Duplicate SD document - EncryptedBase64 is the raw

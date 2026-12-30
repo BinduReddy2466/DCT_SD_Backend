@@ -1,7 +1,16 @@
 // Wires the Manual Validation Details page: document viewer navigation, the RD Code -> RD
-// Name live lookup, Retrieve Title Sequence, and the Save / Close (with remarks) / Ready for
-// Migration flows with unsaved-changes tracking. Mirrors the React frontend's
-// ManualValidationDetailsPage.tsx behavior on top of the new server-rendered form.
+// Name live lookup, the consolidated (logical) Title Record table with its Retrieve/Repeating
+// Title Number Title Sequence flow, and the unified Save / Close (with remarks) / Ready for
+// Migration flows with unsaved-changes tracking.
+//
+// STEP 11E (2026-12-23, Actual Manual Validation UI Integration) - cuts the Title Record section
+// over from the old one-row-per-physical-record TitleRecords model to the consolidated
+// LogicalTitleRecords model (Step 11D's SaveUnified/RetrieveLogicalTitleSequence/
+// SelectLogicalTitleSequence endpoints), reusing those already-verified server implementations
+// rather than introducing any client-side grouping/consolidation/Save logic of its own. The old
+// physical Save/RetrieveTitleSequence/SelectTitleSequence endpoints are left completely
+// unmodified server-side (Step 11D Section 15/Step 11E Section 15) - this page simply no longer
+// calls them.
 (function () {
   'use strict';
 
@@ -12,25 +21,46 @@
     var recordId = document.getElementById('mvRecordId').value;
     var tokenInput = form.querySelector('input[name="__RequestVerificationToken"]');
     var token = tokenInput ? tokenInput.value : '';
+    var anchorRecordIdEl = document.getElementById('mvAnchorRecordId');
+    var editingSnapshotTokenEl = document.getElementById('mvEditingSnapshotToken');
 
     var registryOffices = JSON.parse((document.getElementById('mvRegistryOfficesData') || {}).textContent || '[]');
     var documents = JSON.parse((document.getElementById('mvDocumentsData') || {}).textContent || '[]');
     var documentTypes = JSON.parse((document.getElementById('mvDocumentTypesData') || {}).textContent || '[]');
 
-    // One or more Title Record rows (see Details.cshtml's Title Record(s) table) - every row
-    // sharing the opened record's exact EntryNumberRange, combined server-side into this one
-    // Details view. Always at least 1 (the opened record itself when it has no group siblings),
-    // so a record with no grouping siblings behaves exactly as it always has.
-    var titleRecordRows = Array.prototype.slice.call(document.querySelectorAll('[data-title-record-row]'));
-    var titleRecordFieldSuffixes = ['Title', 'TitleType', 'Plan', 'Block', 'Lot', 'TitleSeq'];
-    var titleRecordFieldIds = [];
-    titleRecordRows.forEach(function (row, i) {
-      titleRecordFieldSuffixes.forEach(function (suffix) {
-        titleRecordFieldIds.push('mv' + suffix + '_' + i);
-      });
-    });
+    var logicalBodyEl = document.getElementById('mvLogicalTitleRecordsBody');
+    var logicalFieldSuffixes = ['Title', 'TitleType', 'Plan', 'Block', 'Lot', 'TitleSeq'];
 
-    var fieldIds = ['mvRdCode', 'mvEntry', 'mvRdName', 'mvDocumentChangesJson', 'mvDocumentRenamesJson'].concat(titleRecordFieldIds);
+    // One generation counter per logical row, bumped whenever that row's own Title/TitleType
+    // changes (an identity change) or a new Retrieve/Select is kicked off for it - and one counter
+    // bumped for every row at once when RD Code changes (Section 6: "When RD Code changes,
+    // invalidate all affected displayed Title Sequences and retrieval tokens"). A response is only
+    // ever applied if its own captured generation still matches the row's CURRENT generation when
+    // the response arrives - this is what stops a slow response for an identity the user has since
+    // changed away from from populating the wrong row (Section 6's own worked example).
+    var rowGeneration = {};
+
+    // True for a row whose Title Sequence was explicitly (re)confirmed via Retrieve/Select since
+    // the last Save/load, even if the confirmed value happens to textually equal what was already
+    // displayed (Section 7's own worked example - record 102's still-blank TitleSequence still
+    // needs this explicit confirmation to be recognized as a pending change, even though the
+    // consolidated display already showed the same value from record 101).
+    var pendingSequenceRetrieval = {};
+
+    function logicalRowCount() {
+      return logicalBodyEl ? logicalBodyEl.querySelectorAll('[data-logical-title-record-row]').length : 0;
+    }
+
+    function logicalFieldIds() {
+      var ids = [];
+      var count = logicalRowCount();
+      for (var i = 0; i < count; i++) {
+        logicalFieldSuffixes.forEach(function (suffix) { ids.push('mv' + suffix + '_' + i); });
+      }
+      return ids;
+    }
+
+    var fieldIds = ['mvRdCode', 'mvEntry', 'mvRdName', 'mvDocumentChangesJson', 'mvDocumentRenamesJson'].concat(logicalFieldIds());
     var fieldEls = {};
     fieldIds.forEach(function (id) {
       fieldEls[id] = document.getElementById(id);
@@ -39,7 +69,8 @@
     function currentValues() {
       var v = {};
       fieldIds.forEach(function (id) {
-        v[id] = fieldEls[id].value || '';
+        var el = fieldEls[id] || document.getElementById(id);
+        v[id] = (el && el.value) || '';
       });
       return v;
     }
@@ -53,6 +84,12 @@
     var revertPendingDocumentChange = null;
 
     function isDirty() {
+      // Section 7 - an explicit Retrieve/Select confirmation always counts as a pending change,
+      // independent of whether the displayed text value itself changed (see
+      // pendingSequenceRetrieval's own comment above).
+      if (Object.keys(pendingSequenceRetrieval).some(function (k) { return pendingSequenceRetrieval[k]; })) {
+        return true;
+      }
       var current = currentValues();
       return fieldIds.some(function (id) {
         return current[id] !== snapshot[id];
@@ -63,160 +100,213 @@
       if (window.showToast) window.showToast(message, variant);
     }
 
-    // --- RD Code -> RD Name live lookup ---
+    // --- RD Code -> RD Name live lookup, plus whole-group Title Sequence invalidation ---
     if (fieldEls.mvRdCode) {
       fieldEls.mvRdCode.addEventListener('input', function () {
         var match = registryOffices.find(function (o) {
           return o.code === fieldEls.mvRdCode.value.trim();
         });
         fieldEls.mvRdName.value = match ? match.name : '';
+
+        // Section 6 - RD Code is part of a Title Sequence's own bound identity server-side (see
+        // ManualValidationService.ApplyLogicalTitleRecordChanges' rdCodeChanged handling), so a
+        // change here invalidates every row's displayed sequence/token, not just one.
+        var count = logicalRowCount();
+        for (var i = 0; i < count; i++) {
+          invalidateRowSequence(i);
+        }
       });
     }
 
-    // Editing Title/TitleType/Plan/Block/Lot invalidates any previously retrieved sequence - for
-    // its own Title Record row only, not the whole group.
-    titleRecordRows.forEach(function (row, i) {
+    // Clears one row's displayed Title Sequence + retrieval token + any pending-retrieval flag,
+    // and bumps its generation so an in-flight Retrieve/Select response for the old identity is
+    // ignored if it arrives after this (Section 6).
+    function invalidateRowSequence(i) {
       var seqEl = document.getElementById('mvTitleSeq_' + i);
-      if (!seqEl) return;
-      ['Title', 'TitleType', 'Plan', 'Block', 'Lot'].forEach(function (suffix) {
-        var el = document.getElementById('mv' + suffix + '_' + i);
-        if (!el) return;
-        el.addEventListener('input', function () { seqEl.value = ''; });
-        el.addEventListener('change', function () { seqEl.value = ''; });
-      });
-    });
+      var tokenEl = document.getElementById('mvTitleSeqToken_' + i);
+      if (seqEl) seqEl.value = '';
+      if (tokenEl) tokenEl.value = '';
+      delete pendingSequenceRetrieval[i];
+      rowGeneration[i] = (rowGeneration[i] || 0) + 1;
+    }
 
-    // --- Retrieve Title Sequence ---
-    // Matching is staged server-side: RD Code + Title Number + Title Type first; if that's
-    // still ambiguous, Plan/Block/Lot narrow it further; if it's *still* ambiguous (a genuinely
-    // Repeating Title Number), the server returns every remaining candidate instead of guessing,
-    // and this shows them in the shared #ajaxModal for manual selection. One button per Title
-    // Record row, all sharing the one modal (only one can be open at a time anyway) and the one
-    // General Information RD Code field.
-    if (titleRecordRows.length > 0) {
-      var rtnModalEl = document.getElementById('ajaxModal');
-      var rtnModalContentEl = document.getElementById('ajaxModalContent');
-      var rtnModal = rtnModalEl && window.bootstrap ? bootstrap.Modal.getOrCreateInstance(rtnModalEl) : null;
-
-      var showRepeatingTitleNumberModal = function (candidates, onSelect) {
-        if (!rtnModalContentEl || !rtnModal) return;
-
-        rtnModalContentEl.innerHTML =
-          '<div class="modal-header">' +
-          '<h5 class="modal-title">Repeating Title Number</h5>' +
-          '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>' +
-          '</div>' +
-          '<div class="modal-body">' +
-          '<div class="table-responsive"><table class="table table-hover align-middle">' +
-          '<thead><tr><th>RD Code</th><th>Title Number</th><th>Title Type</th><th>Plan/Block/Lot</th><th>Title Sequence Number</th><th>Action</th></tr></thead>' +
-          '<tbody id="mvRtnCandidatesBody"></tbody>' +
-          '</table></div>' +
-          '</div>' +
-          '<div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button></div>';
-
-        var tbody = document.getElementById('mvRtnCandidatesBody');
-        candidates.forEach(function (c) {
-          var row = document.createElement('tr');
-          [c.rdCode, c.title, c.titleType, c.pbl, c.sequence].forEach(function (value) {
-            var td = document.createElement('td');
-            td.textContent = value || '—';
-            row.appendChild(td);
-          });
-          var actionTd = document.createElement('td');
-          var selectBtn = document.createElement('button');
-          selectBtn.type = 'button';
-          selectBtn.className = 'btn btn-outline-secondary btn-sm';
-          selectBtn.textContent = 'Select';
-          selectBtn.addEventListener('click', function () {
-            selectBtn.disabled = true;
-            onSelect(c.sequence, function () { selectBtn.disabled = false; });
-          });
-          actionTd.appendChild(selectBtn);
-          row.appendChild(actionTd);
-          tbody.appendChild(row);
+    // Editing Title/TitleType invalidates any previously retrieved sequence for its own row only
+    // (an identity change - Section 6). Plan/Block/Lot changes deliberately do NOT invalidate it
+    // any more (Section 6: "Plan, Block, Lot and EntryNumberRange changes alone must not
+    // invalidate Title Sequence") - this is a deliberate behavior change from the old physical-row
+    // page, which used to clear it on any of the five fields. Delegated on the table body (not
+    // bound per-row at load time) so a row rebuilt after Save (renderLogicalTitleRecords) is
+    // covered automatically, with no re-binding step of its own.
+    if (logicalBodyEl) {
+      ['input', 'change'].forEach(function (eventName) {
+        logicalBodyEl.addEventListener(eventName, function (e) {
+          var el = e.target;
+          if (!el.id) return;
+          var match = /^mv(Title|TitleType)_(\d+)$/.exec(el.id);
+          if (!match) return;
+          invalidateRowSequence(Number(match[2]));
         });
+      });
+    }
 
-        rtnModal.show();
-      };
+    // --- Retrieve/Repeating Title Number Title Sequence (consolidated/logical) ---
+    // Matching is staged server-side exactly as before: RD Code + Title Number + Title Type
+    // first; if still ambiguous, the server returns every remaining candidate (a genuine
+    // Repeating Title Number) for manual selection via the shared #ajaxModal. Never persists
+    // (Step 11D Sections 6-7) - both the single-match and Repeating Title Number paths only ever
+    // return a signed, time-limited retrieval token for the page's own eventual unified Save to
+    // present as proof.
+    var rtnModalEl = document.getElementById('ajaxModal');
+    var rtnModalContentEl = document.getElementById('ajaxModalContent');
+    var rtnModal = rtnModalEl && window.bootstrap ? bootstrap.Modal.getOrCreateInstance(rtnModalEl) : null;
 
-      titleRecordRows.forEach(function (row, i) {
-        var retrieveBtn = document.querySelector('[data-mv-retrieve-title-seq][data-title-record-index="' + i + '"]');
+    var showRepeatingTitleNumberModal = function (candidates, onSelect) {
+      if (!rtnModalContentEl || !rtnModal) return;
+
+      rtnModalContentEl.innerHTML =
+        '<div class="modal-header">' +
+        '<h5 class="modal-title">Repeating Title Number</h5>' +
+        '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>' +
+        '</div>' +
+        '<div class="modal-body">' +
+        '<div class="table-responsive"><table class="table table-hover align-middle">' +
+        '<thead><tr><th>RD Code</th><th>Title Number</th><th>Title Type</th><th>Plan/Block/Lot</th><th>Title Sequence Number</th><th>Action</th></tr></thead>' +
+        '<tbody id="mvRtnCandidatesBody"></tbody>' +
+        '</table></div>' +
+        '</div>' +
+        '<div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button></div>';
+
+      var tbody = document.getElementById('mvRtnCandidatesBody');
+      candidates.forEach(function (c) {
+        var row = document.createElement('tr');
+        [c.rdCode, c.title, c.titleType, c.pbl, c.sequence].forEach(function (value) {
+          var td = document.createElement('td');
+          td.textContent = value || '—';
+          row.appendChild(td);
+        });
+        var actionTd = document.createElement('td');
+        var selectBtn = document.createElement('button');
+        selectBtn.type = 'button';
+        selectBtn.className = 'btn btn-outline-secondary btn-sm';
+        selectBtn.textContent = 'Select';
+        selectBtn.addEventListener('click', function () {
+          selectBtn.disabled = true;
+          onSelect(c.sequence, function () { selectBtn.disabled = false; });
+        });
+        actionTd.appendChild(selectBtn);
+        row.appendChild(actionTd);
+        tbody.appendChild(row);
+      });
+
+      rtnModal.show();
+    };
+
+    // Delegated (not per-button) so a row rebuilt after Save (renderLogicalTitleRecords) is wired
+    // automatically, with no re-binding step of its own.
+    if (logicalBodyEl) {
+      logicalBodyEl.addEventListener('click', function (e) {
+        var retrieveBtn = e.target.closest('[data-mv-retrieve-title-seq]');
         if (!retrieveBtn) return;
 
-        var recordIdEl = document.getElementById('mvTitleRecordId_' + i);
+        var i = Number(retrieveBtn.getAttribute('data-title-record-index'));
+        var rowEl = retrieveBtn.closest('[data-logical-title-record-row]');
+        if (!rowEl) return;
+
+        var anchorRecordId = rowEl.getAttribute('data-anchor-record-id');
+        var memberRecordIds = (rowEl.getAttribute('data-member-record-ids') || '').split(',').filter(Boolean);
         var titleEl = document.getElementById('mvTitle_' + i);
         var titleTypeEl = document.getElementById('mvTitleType_' + i);
         var seqEl = document.getElementById('mvTitleSeq_' + i);
+        var seqTokenEl = document.getElementById('mvTitleSeqToken_' + i);
 
-        // Applies a picked candidate from the Repeating Title Number modal (2026-12-18 defect
-        // fix: this - like the single-match retrieve path below - no longer persists to the
-        // database; the server call only validates recordId, see SelectTitleSequenceAsync).
-        // `snapshot` is deliberately NOT updated here - it's the dirty-check baseline (see
-        // isDirty() above), and the retrieved value must stay a genuine unsaved modification,
-        // indistinguishable from manually editing any other Title Record field, until the user's
-        // own page Save (doSave) resets `snapshot` for real.
-        var persistSequence = function (sequence, onFailure) {
-          var body = new URLSearchParams({ recordId: recordIdEl.value, sequence: sequence, __RequestVerificationToken: token });
-          fetch('/ManualValidation/SelectTitleSequence', { method: 'POST', body: body, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+        // Applies a picked candidate from the Repeating Title Number modal - like the single-match
+        // retrieve path below, this never persists to the database (SelectLogicalTitleSequence
+        // only validates/confirms); `snapshot` is deliberately never updated here, and the
+        // explicit confirmation is tracked via pendingSequenceRetrieval so isDirty() recognizes it
+        // even if the displayed text doesn't change (Section 7).
+        var applyConfirmed = function (generation, sequence, retrievalToken, onFailure, body) {
+          fetch('/ManualValidation/SelectLogicalTitleSequence', { method: 'POST', body: body, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
             .then(function (r) {
               if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;
               return r.json();
             })
             .then(function (data) {
               if (!data) return; // session expired - already redirected above
+              if (rowGeneration[i] !== generation) return; // Section 6 - identity changed meanwhile, discard
               if (data.success) {
-                seqEl.value = sequence;
+                seqEl.value = data.sequence;
+                if (seqTokenEl) seqTokenEl.value = data.retrievalToken || '';
+                pendingSequenceRetrieval[i] = true;
                 if (rtnModal) rtnModal.hide();
                 toast('Title Sequence retrieved successfully.', 'success');
               } else {
-                toast(data.message || 'Could not save the Title Sequence. Please try again.', 'error');
+                toast(data.message || 'Could not confirm the Title Sequence. Please try again.', 'error');
                 if (onFailure) onFailure();
               }
             })
             .catch(function () {
-              toast('Could not save the Title Sequence. Please try again.', 'error');
+              toast('Could not confirm the Title Sequence. Please try again.', 'error');
               if (onFailure) onFailure();
             });
         };
 
-        retrieveBtn.addEventListener('click', function () {
-          var rdCode = fieldEls.mvRdCode.value.trim();
-          var title = titleEl.value.trim();
-          var titleType = titleTypeEl.value.trim();
+        var rdCode = fieldEls.mvRdCode.value.trim();
+        var title = titleEl.value.trim();
+        var titleType = titleTypeEl.value.trim();
 
-          if (!title || !titleType) {
-            seqEl.value = '';
-            toast('No Title Sequence record was found.');
-            return;
-          }
+        if (!title || !titleType) {
+          seqEl.value = '';
+          toast('No Title Sequence record was found.');
+          return;
+        }
 
-          var body = new URLSearchParams({ RecordId: recordIdEl.value, RdCode: rdCode, Title: title, TitleType: titleType, __RequestVerificationToken: token });
-          fetch('/ManualValidation/RetrieveTitleSequence', { method: 'POST', body: body, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
-            .then(function (r) {
-              if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;
-              return r.json();
-            })
-            .then(function (data) {
-              if (!data) return; // session expired - already redirected above
-              if (data.success) {
-                // snapshot deliberately NOT updated - see persistSequence's own comment above;
-                // the retrieved value stays an unsaved modification until the page's own Save.
-                seqEl.value = data.sequence;
-                toast('Title Sequence retrieved successfully.', 'success');
-              } else if (data.ambiguous) {
-                seqEl.value = '';
-                showRepeatingTitleNumberModal(data.candidates || [], function (sequence, onFailure) {
-                  persistSequence(sequence, onFailure);
-                });
-              } else {
-                seqEl.value = '';
-                toast(data.message || 'No Title Sequence record was found.');
-              }
-            })
-            .catch(function () {
-              toast('Could not retrieve the Title Sequence. Please try again.', 'error');
-            });
-        });
+        var generation = (rowGeneration[i] = (rowGeneration[i] || 0) + 1);
+
+        var params = {
+          AnchorRecordId: anchorRecordId,
+          RdCode: rdCode,
+          Title: title,
+          TitleType: titleType,
+          EditingSnapshotToken: editingSnapshotTokenEl.value,
+          __RequestVerificationToken: token,
+        };
+        memberRecordIds.forEach(function (id, idx) { params['MemberRecordIds[' + idx + ']'] = id; });
+
+        fetch('/ManualValidation/RetrieveLogicalTitleSequence', { method: 'POST', body: new URLSearchParams(params), headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+          .then(function (r) {
+            if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;
+            return r.json();
+          })
+          .then(function (data) {
+            if (!data) return; // session expired - already redirected above
+            if (rowGeneration[i] !== generation) return; // Section 6 - a newer request/edit has since superseded this one
+
+            if (data.success) {
+              seqEl.value = data.sequence;
+              if (seqTokenEl) seqTokenEl.value = data.retrievalToken || '';
+              pendingSequenceRetrieval[i] = true;
+              toast('Title Sequence retrieved successfully.', 'success');
+            } else if (data.ambiguous) {
+              seqEl.value = '';
+              showRepeatingTitleNumberModal(data.candidates || [], function (sequence, onFailure) {
+                var selectParams = {
+                  anchorRecordId: anchorRecordId,
+                  editingSnapshotToken: editingSnapshotTokenEl.value,
+                  pendingToken: data.retrievalToken || '',
+                  selectedSequence: sequence,
+                  __RequestVerificationToken: token,
+                };
+                memberRecordIds.forEach(function (id, idx) { selectParams['memberRecordIds[' + idx + ']'] = id; });
+                applyConfirmed(generation, sequence, data.retrievalToken, onFailure, new URLSearchParams(selectParams));
+              });
+            } else {
+              seqEl.value = '';
+              toast(data.message || 'No Title Sequence record was found.');
+            }
+          })
+          .catch(function () {
+            toast('Could not retrieve the Title Sequence. Please try again.', 'error');
+          });
       });
     }
 
@@ -831,23 +921,159 @@
       });
     }
 
+    // Rebuilds the consolidated Title Record table body from the server's freshly recomputed
+    // LogicalTitleRecords (Section 9 - "If previously separate Titles now have the same
+    // compatible identity, render them as one logical Title Record" - row COUNT can legitimately
+    // shrink/grow here, not just field values). Built via DOM APIs (never innerHTML with server
+    // data), mirroring the Supporting Documents list's own renderDocumentList() pattern - the
+    // Retrieve-button click handler and the Title/TitleType invalidation handler are both
+    // delegated on logicalBodyEl itself (see their own setup above), so rebuilt rows need no
+    // listener re-binding of their own.
+    function renderLogicalTitleRecords(logicalRecords) {
+      if (!logicalBodyEl || !logicalRecords) return;
+      logicalBodyEl.innerHTML = '';
+      rowGeneration = {};
+      pendingSequenceRetrieval = {};
+
+      logicalRecords.forEach(function (lr, i) {
+        var memberMissing = {};
+        (lr.members || []).forEach(function (m) {
+          (m.missingFields || []).forEach(function (k) { memberMissing[k] = true; });
+        });
+        var hasIncompleteMember = (lr.members || []).some(function (m) { return (m.missingFields || []).length > 0; });
+        var showIncompleteSequenceHint = hasIncompleteMember && !!lr.titleSequence;
+        var memberRecordIds = lr.memberRecordIds || [];
+        var anchorRecordId = memberRecordIds.length ? memberRecordIds[0] : 0;
+
+        var row = document.createElement('tr');
+        row.setAttribute('data-logical-title-record-row', '');
+        row.setAttribute('data-title-record-index', String(i));
+        row.setAttribute('data-member-record-ids', memberRecordIds.join(','));
+        row.setAttribute('data-anchor-record-id', String(anchorRecordId));
+
+        function cell(className) {
+          var td = document.createElement('td');
+          if (className) td.className = className;
+          row.appendChild(td);
+          return td;
+        }
+
+        function hidden(parent, name, value) {
+          var input = document.createElement('input');
+          input.type = 'hidden';
+          input.name = name;
+          input.value = value == null ? '' : value;
+          parent.appendChild(input);
+          return input;
+        }
+
+        function textInput(parent, id, name, value, ariaLabel) {
+          var input = document.createElement('input');
+          input.type = 'text';
+          input.className = 'form-control form-control-sm';
+          input.id = id;
+          input.name = name;
+          input.value = value || '';
+          input.setAttribute('aria-label', ariaLabel);
+          parent.appendChild(input);
+          return input;
+        }
+
+        var idxTd = document.createElement('td');
+        idxTd.className = 'small text-muted';
+        idxTd.textContent = String(i + 1);
+        row.appendChild(idxTd);
+
+        var titleTd = cell(memberMissing.title ? 'mb-3 missing-field' : 'mb-3');
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].AnchorRecordId', anchorRecordId);
+        memberRecordIds.forEach(function (id, m) { hidden(titleTd, 'LogicalTitleRecords[' + i + '].MemberRecordIds[' + m + ']', id); });
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].OriginalTitle', lr.title);
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].OriginalTitleType', lr.titleType);
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].OriginalPlan', lr.plan);
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].OriginalBlock', lr.block);
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].OriginalLot', lr.lot);
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].OriginalTitleSequence', lr.titleSequence);
+        hidden(titleTd, 'LogicalTitleRecords[' + i + '].TitleSequenceRetrievalToken', '').id = 'mvTitleSeqToken_' + i;
+        textInput(titleTd, 'mvTitle_' + i, 'LogicalTitleRecords[' + i + '].Title', lr.title, 'Title Number');
+
+        var typeTd = cell(memberMissing.titleType ? 'mb-3 missing-field' : 'mb-3');
+        var select = document.createElement('select');
+        select.className = 'form-select form-select-sm';
+        select.id = 'mvTitleType_' + i;
+        select.name = 'LogicalTitleRecords[' + i + '].TitleType';
+        select.setAttribute('aria-label', 'Title Type');
+        [['', 'Select'], ['TCT', 'TCT'], ['OCT', 'OCT']].forEach(function (pair) {
+          var opt = document.createElement('option');
+          opt.value = pair[0];
+          opt.textContent = pair[1];
+          if (pair[0] && pair[0] === lr.titleType) opt.selected = true;
+          select.appendChild(opt);
+        });
+        typeTd.appendChild(select);
+
+        textInput(cell(memberMissing.plan ? 'mb-3 missing-field' : 'mb-3'), 'mvPlan_' + i, 'LogicalTitleRecords[' + i + '].Plan', lr.plan, 'Plan Number');
+        textInput(cell(memberMissing.block ? 'mb-3 missing-field' : 'mb-3'), 'mvBlock_' + i, 'LogicalTitleRecords[' + i + '].Block', lr.block, 'Block Number');
+        textInput(cell(memberMissing.lot ? 'mb-3 missing-field' : 'mb-3'), 'mvLot_' + i, 'LogicalTitleRecords[' + i + '].Lot', lr.lot, 'Lot Number');
+
+        var seqTd = cell((memberMissing.titleSequence || showIncompleteSequenceHint) ? 'mb-3 missing-field' : 'mb-3');
+        if (showIncompleteSequenceHint) {
+          seqTd.title = 'Retrieved for one or more members only - some physical records in this Title Record still have missing fields.';
+        }
+        var seqInput = textInput(seqTd, 'mvTitleSeq_' + i, 'LogicalTitleRecords[' + i + '].TitleSequence', lr.titleSequence, 'Title Sequence');
+        seqInput.readOnly = true;
+        seqInput.classList.add('bg-body-secondary', 'font-monospace');
+        if (!lr.titleSequence) seqInput.placeholder = 'Not yet retrieved';
+
+        var actionTd = cell(null);
+        var retrieveBtn = document.createElement('button');
+        retrieveBtn.type = 'button';
+        retrieveBtn.className = 'btn btn-outline-secondary btn-sm w-100';
+        retrieveBtn.setAttribute('data-mv-retrieve-title-seq', '');
+        retrieveBtn.setAttribute('data-title-record-index', String(i));
+        retrieveBtn.textContent = 'Retrieve Title Sequence';
+        actionTd.appendChild(retrieveBtn);
+
+        logicalBodyEl.appendChild(row);
+      });
+    }
+
     // --- Save ---
+    // Section 8 - "Prevent duplicate Save submissions while a request is in progress." Guarded
+    // here (not just on the Save button's own click handler) so every caller of doSave - the plain
+    // Save button, Save and Close, and Ready for Migration's own silent pre-save - shares the same
+    // single in-flight request, and a second click/invocation while one is still pending is simply
+    // ignored rather than firing a second overlapping SaveUnified call.
+    var saveInFlight = false;
+    var saveButtons = [document.getElementById('mvSaveBtn'), document.getElementById('mvSaveAndCloseBtn')];
+
+    function setSaveButtonsDisabled(disabled) {
+      saveButtons.forEach(function (btn) { if (btn) btn.disabled = disabled; });
+    }
+
     function doSave(silent) {
+      if (saveInFlight) {
+        return Promise.resolve(false);
+      }
+
       if (!isDirty()) {
         if (!silent) toast('No changes detected.');
         return Promise.resolve(true);
       }
 
+      saveInFlight = true;
+      setSaveButtonsDisabled(true);
+
       var formData = new FormData(form);
-      return fetch('/ManualValidation/Save/' + recordId, { method: 'POST', body: formData, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+      return fetch('/ManualValidation/SaveUnified/' + recordId, { method: 'POST', body: formData, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
         .then(function (r) {
           if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;
           // The server only ever returns JSON from this endpoint for the outcomes it expects
-          // (success, or a recognized business/file-system failure - see ManualValidationController.
-          // Save); anything else (an unhandled exception, a network-level failure) falls back to
-          // the app's generic HTML error page or an empty body, which r.json() can't parse - without
-          // checking r.ok/content-type first, that parse failure used to reject this promise with no
-          // .catch() anywhere in the chain, so Save would silently do nothing at all in the browser.
+          // (success, or a recognized business/file-system/conflict/snapshot failure - see
+          // ManualValidationController.SaveUnified); anything else (an unhandled exception, a
+          // network-level failure) falls back to the app's generic HTML error page or an empty
+          // body, which r.json() can't parse - without checking r.ok/content-type first, that
+          // parse failure used to reject this promise with no .catch() anywhere in the chain, so
+          // Save would silently do nothing at all in the browser.
           if (!r.ok) {
             throw new Error('Save request failed with status ' + r.status);
           }
@@ -856,18 +1082,23 @@
         .then(function (data) {
           if (!data) return false; // session expired - already redirected above
           if (!data.success) {
+            // Section 4 - a stale/tampered snapshot, stale membership, or any other rejected Save
+            // leaves every unsaved input exactly as it was (no auto-retry with a fresh snapshot -
+            // the user must explicitly refresh/reopen) - only the pending Document Type
+            // correction is dropped, per the existing Save acceptance criteria.
             toast(data.message || 'Unable to save changes.', 'error');
-            // Per the acceptance criteria, a failed save must leave the physical file, DocumentsJson
-            // and UI exactly as they were - so drop the pending Document Type correction rather than
-            // leaving a selection in the UI that implies something was persisted.
             if (typeof revertPendingDocumentChange === 'function') revertPendingDocumentChange();
             return false;
           }
           fieldEls.mvRdName.value = data.rdName || '';
           if (typeof applySavedDocuments === 'function') applySavedDocuments(data.documents);
+          renderLogicalTitleRecords(data.logicalTitleRecords || []);
+          if (editingSnapshotTokenEl) editingSnapshotTokenEl.value = data.editingSnapshotToken || '';
+          fieldIds = ['mvRdCode', 'mvEntry', 'mvRdName', 'mvDocumentChangesJson', 'mvDocumentRenamesJson'].concat(logicalFieldIds());
+          fieldEls = {};
+          fieldIds.forEach(function (id) { fieldEls[id] = document.getElementById(id); });
           snapshot = currentValues();
           applyMissingFields(data.missingFields || []);
-          applyTitleRecordMissingFields(data.titleRecords || []);
           if (!silent) toast('Saved Successfully.', 'success');
           loadRemarks(1);
           return true;
@@ -877,11 +1108,16 @@
           if (typeof revertPendingDocumentChange === 'function') revertPendingDocumentChange();
           if (window.console) console.error('Manual Validation Save failed', err);
           return false;
+        })
+        .then(function (result) {
+          saveInFlight = false;
+          setSaveButtonsDisabled(false);
+          return result;
         });
     }
 
     // General Information fields only (rdCode/rdName/entry) - shown once, shared by the whole
-    // group, so they're outside the per-Title-Record loop below.
+    // group, so they're outside the per-Title-Record loop above.
     function applyMissingFields(missing) {
       var map = { rdCode: 'mvRdCode', rdName: 'mvRdName', entry: 'mvEntry' };
       var missingSet = {};
@@ -891,23 +1127,6 @@
         if (!el) return;
         var wrapper = el.closest('.mb-3');
         if (wrapper) wrapper.classList.toggle('missing-field', !!missingSet[key]);
-      });
-    }
-
-    // titleRecords is the server's freshly computed per-row missing-field list (same order as
-    // the rendered rows - both are the group in ascending Id order), applied row by row so
-    // Saving one Title Record's fields doesn't disturb another row's gold outline.
-    function applyTitleRecordMissingFields(titleRecords) {
-      var map = { title: 'mvTitle', titleType: 'mvTitleType', plan: 'mvPlan', block: 'mvBlock', lot: 'mvLot', titleSequence: 'mvTitleSeq' };
-      titleRecords.forEach(function (tr, i) {
-        var missingSet = {};
-        (tr.missingFields || []).forEach(function (k) { missingSet[k] = true; });
-        Object.keys(map).forEach(function (key) {
-          var el = document.getElementById(map[key] + '_' + i);
-          if (!el) return;
-          var wrapper = el.closest('.mb-3');
-          if (wrapper) wrapper.classList.toggle('missing-field', !!missingSet[key]);
-        });
       });
     }
 
@@ -966,7 +1185,14 @@
           rfmModal.hide();
           doSave(true).then(function (saved) {
             if (!saved) { setRfmProcessing(false); return; }
-            var body = new URLSearchParams({ __RequestVerificationToken: token });
+            // STEP 11F - always the snapshot doSave() just refreshed (or, if there was nothing to
+            // save, the one already in the field from the last Details load/Save) - never a stale
+            // pre-Save token. The server independently re-validates it as the confirmed group this
+            // migration preparation is scoped to.
+            var body = new URLSearchParams({
+              editingSnapshotToken: editingSnapshotTokenEl ? editingSnapshotTokenEl.value : '',
+              __RequestVerificationToken: token
+            });
             fetch('/ManualValidation/ReadyForMigration/' + recordId, { method: 'POST', body: body, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
               .then(function (r) {
                 if (window.handleUnauthenticatedAjax && window.handleUnauthenticatedAjax(r)) return null;

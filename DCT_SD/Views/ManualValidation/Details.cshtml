@@ -30,6 +30,14 @@
          row - only sent as part of this same Save submit, same convention as DocumentChangesJson
          above. -->
     <input type="hidden" id="mvDocumentRenamesJson" name="DocumentRenamesJson" value="" />
+    <!-- STEP 11E (2026-12-23) - the whole-group unified Save contract: AnchorRecordId identifies
+         the opened record itself (validated against the route id server-side - see
+         ManualValidationController.SaveUnified), EditingSnapshotToken is the Step 11B protected
+         editing-session token minted when this page was opened/last refreshed by a Save, and is
+         replaced with the freshly-issued token after every successful Save - never reused past its
+         own Save. -->
+    <input type="hidden" id="mvAnchorRecordId" name="AnchorRecordId" value="@Model.Id" />
+    <input type="hidden" id="mvEditingSnapshotToken" name="EditingSnapshotToken" value="@Model.EditingSnapshotToken" />
 
     <div class="card p-3 mb-3">
         <h6 class="text-muted text-uppercase small fw-semibold mb-2">General Information</h6>
@@ -65,48 +73,28 @@
                         <th style="min-width: 180px;">Actions</th>
                     </tr>
                 </thead>
-                <tbody>
-                    <!-- One row per ManualValidationRequests row sharing this record's exact
-                         EntryNumberRange (see ManualValidationService.GetGroupRecordsAsync) - always
-                         at least 1 (the opened record itself). Each row's RecordId travels as a
-                         hidden field so Save can write its Title/TitleType/Plan/Block/Lot/
-                         TitleSequence back to the correct underlying row, never guessed by
-                         position. Not a user-editable list - rows come solely from the group, so
-                         there is no Add/Remove Title Record affordance. -->
-                    @for (var i = 0; i < Model.TitleRecords.Count; i++)
+                <tbody id="mvLogicalTitleRecordsBody">
+                    <!-- STEP 11E (2026-12-23, Actual Manual Validation UI Integration) - one row per
+                         CONSOLIDATED logical Title Record (Model.LogicalTitleRecords -
+                         ManualValidationService.BuildLogicalTitleRecords), not per physical
+                         ManualValidationRequests row any more: repeated/compatible physical members
+                         sharing the same Title Number (and, per the existing verified backend
+                         grouping rules, the same populated Title Type/Title Sequence where
+                         applicable) are combined into one editable row, with Plan/Block/Lot shown as
+                         the server's own distinct comma-separated aggregate. The physical
+                         MemberRecordIds this row represents travel as hidden fields (never
+                         rediscovered client-side) so the unified Save can re-validate membership and
+                         write every field identically to each underlying member. Not a
+                         user-editable list - rows come solely from the group, so there is no
+                         Add/Remove Title Record affordance. This initial server render uses a named
+                         partial (_LogicalTitleRecordRow); manual-validation-details.js's own
+                         renderLogicalTitleRecords() rebuilds the same row structure via DOM APIs
+                         after a successful Save (the same pattern the Supporting Documents list
+                         already uses for its own post-Save/post-toggle refresh), since a Razor
+                         partial cannot itself be invoked from client-side JavaScript. -->
+                    @for (var i = 0; i < Model.LogicalTitleRecords.Count; i++)
                     {
-                        var titleRecord = Model.TitleRecords[i];
-                        var trMissing = new HashSet<string>(titleRecord.MissingFields);
-                        <tr data-title-record-row data-title-record-index="@i">
-                            <td class="small text-muted">@(i + 1)</td>
-                            <td class="mb-3 @(trMissing.Contains("title") ? "missing-field" : "")">
-                                <input type="hidden" id="mvTitleRecordId_@i" name="TitleRecords[@i].RecordId" value="@titleRecord.RecordId" />
-                                <input type="text" class="form-control form-control-sm" id="mvTitle_@i" name="TitleRecords[@i].Title" value="@titleRecord.Title" aria-label="Title Number" />
-                            </td>
-                            <td class="mb-3 @(trMissing.Contains("titleType") ? "missing-field" : "")">
-                                <select class="form-select form-select-sm" id="mvTitleType_@i" name="TitleRecords[@i].TitleType" aria-label="Title Type">
-                                    <option value="">Select</option>
-                                    <option value="TCT" selected="@(titleRecord.TitleType == "TCT")">TCT</option>
-                                    <option value="OCT" selected="@(titleRecord.TitleType == "OCT")">OCT</option>
-                                </select>
-                            </td>
-                            <td class="mb-3 @(trMissing.Contains("plan") ? "missing-field" : "")">
-                                <input type="text" class="form-control form-control-sm" id="mvPlan_@i" name="TitleRecords[@i].Plan" value="@titleRecord.Plan" aria-label="Plan Number" />
-                            </td>
-                            <td class="mb-3 @(trMissing.Contains("block") ? "missing-field" : "")">
-                                <input type="text" class="form-control form-control-sm" id="mvBlock_@i" name="TitleRecords[@i].Block" value="@titleRecord.Block" aria-label="Block Number" />
-                            </td>
-                            <td class="mb-3 @(trMissing.Contains("lot") ? "missing-field" : "")">
-                                <input type="text" class="form-control form-control-sm" id="mvLot_@i" name="TitleRecords[@i].Lot" value="@titleRecord.Lot" aria-label="Lot Number" />
-                            </td>
-                            <td class="mb-3 @(trMissing.Contains("titleSequence") ? "missing-field" : "")">
-                                <input type="text" class="form-control form-control-sm bg-body-secondary font-monospace" id="mvTitleSeq_@i" name="TitleRecords[@i].TitleSequence" readonly
-                                       placeholder="@(string.IsNullOrWhiteSpace(titleRecord.TitleSequence) ? "Not yet retrieved" : "")" value="@titleRecord.TitleSequence" aria-label="Title Sequence" />
-                            </td>
-                            <td>
-                                <button type="button" class="btn btn-outline-secondary btn-sm w-100" data-mv-retrieve-title-seq data-title-record-index="@i">Retrieve Title Sequence</button>
-                            </td>
-                        </tr>
+                        @await Html.PartialAsync("_LogicalTitleRecordRow", new LogicalTitleRecordRowViewModel { Index = i, Record = Model.LogicalTitleRecords[i] })
                     }
                 </tbody>
             </table>

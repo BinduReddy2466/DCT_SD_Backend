@@ -19,7 +19,17 @@
     // and SdStatus flips to "Failed" the moment ANY document is Failed regardless of the others -
     // so this is still the only way left to retry just that document (see ProcessMigrationAsync's
     // documentsToSubmit filter, which only resubmits non-succeeded documents).
-    var canReprocess = Model.ProcessingStatus is "Failed" or "RetryPending" || Model.SdStatus == "Failed";
+    // STEP 11G.1 closeout (2026-12-23) - aligned with MigrationService.MapToListItem's own
+    // CanReprocess (Migration Monitoring list): also true for a record whose Ready for Migration
+    // persist succeeded but whose background stage/submit phase never ran (process crash/restart
+    // before the in-process, non-durable queue drained it) - ProcessingStatus is still null,
+    // AttemptCount is still 0, and MigrationStatus (ConsolidatedMigrationStatus) reads "Ready for
+    // Migration" in that state. The list page's own CanView hides this row's Details link for that
+    // exact status, but this action has no such gate, so a direct URL could still reach this page -
+    // this view's own canReprocess must not silently disagree with what the list page would show.
+    var canReprocess = Model.ProcessingStatus is "Failed" or "RetryPending"
+        || Model.SdStatus == "Failed"
+        || (Model.ProcessingStatus is null && Model.AttemptCount == 0 && Model.MigrationStatus == "Ready for Migration");
 
     var sdStatusDisplay = string.IsNullOrEmpty(Model.SdStatus) ? null : StatusDisplay.SdStatusToDisplay(Model.SdStatus);
 
