@@ -1002,7 +1002,7 @@
         select.id = 'mvTitleType_' + i;
         select.name = 'LogicalTitleRecords[' + i + '].TitleType';
         select.setAttribute('aria-label', 'Title Type');
-        [['', 'Select'], ['TCT', 'TCT'], ['OCT', 'OCT']].forEach(function (pair) {
+        [['', 'Select'], ['TCT', 'TCT'], ['OCT', 'OCT'], ['CCT', 'CCT']].forEach(function (pair) {
           var opt = document.createElement('option');
           opt.value = pair[0];
           opt.textContent = pair[1];
